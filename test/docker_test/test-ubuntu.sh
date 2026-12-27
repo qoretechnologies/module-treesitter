@@ -33,6 +33,9 @@ cmake .. -DCMAKE_BUILD_TYPE=debug -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX}
 make -j${MAKE_JOBS}
 make install
 
+# Verify Doxygen input validation (qore#9304)
+python3 -I "${MODULE_SRC_DIR}/test/test_check_dox_inputs.py" -v
+
 # add Qore user and group
 groupadd -o -g ${QORE_GID} qore
 useradd -o -m -d /home/qore -u ${QORE_UID} -g ${QORE_GID} qore
