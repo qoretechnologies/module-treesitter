@@ -312,7 +312,6 @@ add_dependencies(${module_name} QORE_INC_FILES)
 target_link_libraries(${module_name} tree-sitter-grammars ${QORE_LIBRARY})
 
 set(MODULE_DOX_INPUT ${CMAKE_CURRENT_BINARY_DIR}/mainpage.dox ${QPP_DOX})
-string(REPLACE ";" " " MODULE_DOX_INPUT "${MODULE_DOX_INPUT}")
 
 if (DEFINED ENV{DOXYGEN_EXECUTABLE})
     set(DOXYGEN_EXECUTABLE $ENV{DOXYGEN_EXECUTABLE})
@@ -387,5 +386,13 @@ qore_config_info()
 if (DOXYGEN_FOUND)
     qore_wrap_dox(QORE_DOX_SRC ${QORE_DOX_TMPL_SRC})
     add_custom_target(QORE_MOD_DOX_FILES DEPENDS ${QORE_DOX_SRC})
-    add_dependencies(docs-module QORE_MOD_DOX_FILES)
+    add_custom_target(TREESITTER_CHECK_DOX_INPUTS
+        COMMAND ${CMAKE_COMMAND}
+            "-DDOX_INPUTS=${MODULE_DOX_INPUT}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/CheckDoxInputs.cmake"
+        COMMENT "Verifying Doxygen input files"
+        VERBATIM
+    )
+    add_dependencies(TREESITTER_CHECK_DOX_INPUTS ${module_name} QORE_MOD_DOX_FILES)
+    add_dependencies(docs-module QORE_MOD_DOX_FILES TREESITTER_CHECK_DOX_INPUTS)
 endif()
