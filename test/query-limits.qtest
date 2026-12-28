@@ -1,0 +1,207 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%prepend-module-path ${SCRIPT_DIR}/../build
+%requires QUnit
+%requires treesitter
+
+%exec-class QueryLimitsTest
+
+#! The patterns of #match? and #not-match? stop at the limits of the thread and of the Program
+class QueryLimitsTest inherits QUnit::Test {
+    private {
+        #! the length of a name whose search needs more stack than a thread has
+        const LongName = 200000;
+
+        #! the size of a small stack in bytes
+        const SmallStack = 512 * 1024;
+
+        #! a pattern that tries both ways for each character of a name
+        const Endless = "^(A|A)*b$";
+    }
+
+    constructor() : QUnit::Test("QueryLimitsTest", "1.0", \ARGV) {
+        addTestCase("a long name ends with the limit of the stack and not the process", \longNameTest());
+        addTestCase("a cursor stops at the match with the error", \cursorTest());
+        addTestCase("the bundled queries with a long name", \bundledTest());
+        addTestCase("patterns with many repeats", \repeatTest());
+        addTestCase("patterns that are not valid or refused", \refusedTest());
+        addTestCase("the time limit of a sandbox", \timeTest());
+        addTestCase("a thread uses a query while another one searches", \threadTest());
+        set_return_value(main());
+    }
+
+    #! Returns a query for the names that match the pattern
+    private static TreeSitterQuery query(string pattern, string predicate = "match?") {
+        return new TreeSitterQuery("python", sprintf("((identifier) @id (#%s @id \"%s\"))", predicate,
+            replace(pattern, "\\", "\\\\")));
+    }
+
+    #! Returns the root node for a source with one name
+    private static TreeSitterNode root(string name) {
+        TreeSitterParser parser("python");
+        return parser.parse(name + " = 1\n").getRootNode();
+    }
+
+    #! All ways to run a query
+    private static hash<string, code> ways(TreeSitterQuery q) {
+        return {
+            "captures": auto sub (TreeSitterNode n) { return (map $1.node.text, q.captures(n)); },
+            "execute": auto sub (TreeSitterNode n) { return (map $1.captures[0].node.text, q.execute(n)); },
+            "nextCapture": auto sub (TreeSitterNode n) {
+                TreeSitterQueryCursor c(q);
+                c.exec(n);
+                *hash<auto> h = c.nextCapture();
+                return h ? (h.node.text,) : ();
+            },
+            "nextMatch": auto sub (TreeSitterNode n) {
+                TreeSitterQueryCursor c(q);
+                c.exec(n);
+                *hash<auto> h = c.nextMatch();
+                return h ? (h.captures[0].node.text,) : ();
+            },
+        };
+    }
+
+    # this Program has no sandbox: the limit is that of the thread
+    longNameTest() {
+        TreeSitterNode long_name = root(strmul("A", LongName));
+        TreeSitterNode name = root("AB");
+        foreach string predicate in ("match?", "not-match?") {
+            list<string> expected = predicate == "match?" ? ("AB",) : ();
+            foreach hash<auto> i in (ways(query("^[A-Z]*$", predicate)).pairIterator()) {
+                string desc = predicate + " " + i.key;
+                assertThrows("STACK-LIMIT-EXCEEDED", i.value, long_name, desc);
+                # the query is still usable
+                assertEq(expected, i.value(name), desc);
+            }
+        }
+    }
+
+    cursorTest() {
+        TreeSitterParser parser("python");
+        TreeSitterNode n = parser.parse(strmul("A", LongName) + " = 1\nAB = 2\n").getRootNode();
+        foreach string method in ("nextMatch", "nextCapture") {
+            TreeSitterQueryCursor c(query("^[A-Z]*$"));
+            c.exec(n);
+            code next = auto sub () { return call_object_method(c, method); };
+            assertThrows("STACK-LIMIT-EXCEEDED", next, NOTHING, method);
+            # the match after it is still to come, and it is the last one
+            hash<auto> h = next();
+            assertEq("AB", (method == "nextMatch" ? h.captures[0] : h).node.text, method);
+            assertNothing(next(), method);
+        }
+    }
+
+    bundledTest() {
+        foreach hash<auto> i in ({
+            "python": "%s = 1\n",
+            "javascript": "%s;\n",
+            "java": "class %s {}\n",
+        }.pairIterator()) {
+            TreeSitterParser parser(i.key);
+            TreeSitterQuery q(i.key, TreeSitterParser::getHighlightQuery(i.key));
+            assertThrows("STACK-LIMIT-EXCEEDED", \q.captures(),
+                parser.parse(sprintf(i.value, strmul("A", LongName))).getRootNode(), i.key);
+            list<hash<auto>> l = q.captures(parser.parse(sprintf(i.value, "ABC")).getRootNode());
+            assertTrue((map True, l, $1.node.text == "ABC").size() > 0, i.key);
+        }
+    }
+
+    repeatTest() {
+        TreeSitterNode name = root("A");
+        # the search for these goes deep without reading a character
+        foreach string pattern in ("^(){20000}$", "^(?:|){9000}b", "^(?:a??){9000}b", "^(?:()*){9000}$") {
+            assertEq("STACK-LIMIT-EXCEEDED", smallStack(query(pattern), name), pattern);
+        }
+        assertEq(0, smallStack(query("^(){20}$"), name));
+        assertEq(1, smallStack(query("^(?:|){10}A"), name));
+        # a long pattern
+        assertThrows("STACK-LIMIT-EXCEEDED", \query(strmul("(", 50000) + "a" + strmul(")", 50000)).captures(), name);
+    }
+
+    #! Returns the number of captures in a thread with a small stack, or the error code
+    private static auto smallStack(TreeSitterQuery q, TreeSitterNode name) {
+        Queue result();
+        int old = set_default_thread_stack_size(SmallStack);
+        on_exit set_default_thread_stack_size(old);
+        background sub () {
+            try {
+                result.push(q.captures(name).size());
+            } catch (hash<ExceptionInfo> ex) {
+                result.push(ex.err);
+            }
+        }();
+        return result.get();
+    }
+
+    refusedTest() {
+        TreeSitterNode name = root("bb");
+        # a pattern that is not valid matches nothing, also when it is used again
+        TreeSitterQuery q = query("(");
+        assertEq((), q.captures(name));
+        assertEq((), q.captures(name));
+        assertEq(1, query("(", "not-match?").captures(name).size());
+        # a back reference can have a limited number of empty alternatives before it
+        assertEq(1, query("^(b)?(?:|){16}\\1$").captures(name).size());
+        q = query("^(b)?(?:|){17}\\1$");
+        assertThrows("TREESITTER-QUERY-ERROR", "no more than 16 alternatives", \q.captures(), name);
+        assertThrows("TREESITTER-QUERY-ERROR", "no more than 16 alternatives", \q.captures(), name);
+        assertEq(1, query("^(b)?(?:|){17}b$").captures(name).size());
+    }
+
+    timeTest() {
+        foreach hash<auto> i in ({
+            Endless: strmul("A", 60),
+            "^(?:|){40}b": "A",
+        }.pairIterator()) {
+            SandboxManager sm();
+            sm.setWallTimeLimit(300);
+            Program p(PO_NEW_STYLE);
+            p.setSandboxManager(sm);
+            p.loadModule("treesitter");
+            p.parse("int sub test(string pattern, string name) {
+                TreeSitterParser parser('python');
+                TreeSitterQuery q('python', sprintf('((identifier) @id (#match? @id \"%s\"))', pattern));
+                return q.captures(parser.parse(name + ' = 1\\n').getRootNode()).size();
+            }", "limited");
+            assertThrows("SANDBOX-TIMEOUT", \p.callFunction(), ("test", i.key, i.value), i.key);
+            if (i.key == Endless) {
+                # with little to do, the call ends
+                assertEq(1, p.callFunction("test", i.key, "Ab"));
+            }
+        }
+    }
+
+    threadTest() {
+        # one query with a pattern that never ends for one of the names
+        TreeSitterQuery q = query(Endless);
+        TreeSitterNode slow = root(strmul("A", 60));
+        TreeSitterNode name = root("Ab");
+        Queue started();
+        Queue result();
+        int tid = background sub () {
+            started.push(True);
+            try {
+                q.captures(slow);
+                result.push("done");
+            } catch (hash<ExceptionInfo> ex) {
+                result.push(ex.err);
+            }
+        }();
+        started.get();
+        # the search of the other thread does not end before it is cancelled, and holds up no other one
+        for (int i = 0; i < 2000; ++i) {
+            if (q.captures(name).size() != 1) {
+                fail("no match");
+            }
+        }
+        assertTrue(result.empty(), "the other thread is still at work");
+        assertTrue(cancel_thread(tid, "the test is done"));
+        assertEq("THREAD-CANCELLED", result.get());
+        assertEq(1, q.captures(name).size());
+    }
+}

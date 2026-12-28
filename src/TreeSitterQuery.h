@@ -25,13 +25,43 @@
 
 #include "treesitter-module.h"
 #include "TreeSitterNode.h"
+#include "QoreCheckedRegex.h"
 
 #include <string>
 #include <vector>
-#include <regex>
 #include <unordered_map>
 
+//! The checks of the searches for the patterns of a query; see QoreCheckedRegex
+/** A failed check raises an exception in the current sink and throws Abort
+*/
+class TreeSitterRegexCheck {
+public:
+    //! Ends a search or a compilation after a check raised a Qore exception
+    struct Abort {
+    };
+
+    //! Sets the exception sink of the current thread for the checks, as long as it exists
+    class Helper {
+    public:
+        DLLLOCAL explicit Helper(ExceptionSink* xsink);
+        DLLLOCAL ~Helper();
+        Helper(const Helper&) = delete;
+        Helper& operator=(const Helper&) = delete;
+
+    private:
+        ExceptionSink* old;
+    };
+
+    DLLLOCAL static void compile(const char* pattern, size_t len);
+    DLLLOCAL static QoreRegexSearchState& state();
+    DLLLOCAL static void stack(size_t bytes);
+    DLLLOCAL static void cancel();
+};
+
 //! Wraps a tree-sitter query for pattern matching
+/** One query can be executed by several threads at the same time: each execution has a cursor of its own, and only
+    reads the query
+*/
 class TreeSitterQuery : public AbstractPrivateData {
 public:
     //! Create a query for the given language
@@ -109,9 +139,10 @@ public:
 
     //! Evaluate predicates for a pattern match (public for TreeSitterQueryCursor access)
     /** @param metadata optional metadata hash for #is?/#is-not? evaluation
-        @return true if all predicates pass (match is valid) */
+        @return true if all predicates pass (match is valid); false with an exception raised if the evaluation was
+        stopped */
     DLLLOCAL bool evaluatePredicates(uint32_t pattern_index, const TSQueryMatch& match,
-                                      const std::string& src,
+                                      const std::string& src, ExceptionSink* xsink,
                                       const QoreHashNode* metadata = nullptr) const;
 
     //! Collect #set! directives for a pattern match
@@ -145,9 +176,21 @@ private:
     bool has_max_start_depth = false;
     uint32_t max_start_depth = UINT32_MAX;
 
-    // Compiled regex cache for #match? predicates
-    mutable std::unordered_map<std::string, std::regex> regex_cache;
+    //! A compiled pattern
+    typedef QoreCheckedRegex<TreeSitterRegexCheck> Regex;
+
+    // Compiled regex cache for #match? predicates, with nullptr for patterns that are not valid; the lock is for the
+    // cache and not for the searches
+    mutable std::unordered_map<std::string, std::shared_ptr<const Regex>> regex_cache;
     mutable std::mutex regex_cache_mutex;
+
+    //! Returns the compiled pattern, or nullptr if it is not valid or, with an exception raised, if it was refused
+    DLLLOCAL std::shared_ptr<const Regex> getRegex(const std::string& pattern, ExceptionSink* xsink) const;
+
+    //! Returns true if the pattern of a predicate matches a part of the text
+    /** returns false for a pattern that is not valid, and with an exception raised if the search was stopped
+    */
+    DLLLOCAL bool matches(const std::string& pattern, const std::string& text, ExceptionSink* xsink) const;
 
     //! Apply stored cursor settings to a query cursor
     DLLLOCAL void applyCursorSettings(TSQueryCursor* cursor) const;

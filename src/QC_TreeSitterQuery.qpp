@@ -117,6 +117,14 @@ TreeSitterQuery::copy() {
     \c \#any-of?, \c \#not-any-of?) are automatically evaluated and matches that
     fail predicates are filtered out.
 
+    @note The regular expressions of \c \#match? and \c \#not-match? are ECMAScript regular expressions. One that is not
+    valid matches nothing. One that has a back reference can have no more than 16 alternatives whose two sides are both
+    empty, such as <tt>(?:|)</tt>, after the expansion of its counted repeats.
+
+    @throw STACK-LIMIT-EXCEEDED a pattern or a text needs more stack than the current thread has
+    @throw THREAD-CANCELLED the current thread was cancelled
+    @throw TREESITTER-QUERY-ERROR a pattern of a predicate cannot be searched for
+
     @par Example:
     @code{.py}
 TreeSitterQuery query("python", "(function_definition name: (identifier) @name) @func");
@@ -151,6 +159,14 @@ list<hash<auto>> TreeSitterQuery::execute(TreeSitterNode[TreeSitterNode] node) {
     @note Query predicates (\c \#eq?, \c \#not-eq?, \c \#match?, \c \#not-match?,
     \c \#any-of?, \c \#not-any-of?) are automatically evaluated and captures from
     matches that fail predicates are filtered out.
+
+    @note The regular expressions of \c \#match? and \c \#not-match? are ECMAScript regular expressions. One that is not
+    valid matches nothing. One that has a back reference can have no more than 16 alternatives whose two sides are both
+    empty, such as <tt>(?:|)</tt>, after the expansion of its counted repeats.
+
+    @throw STACK-LIMIT-EXCEEDED a pattern or a text needs more stack than the current thread has
+    @throw THREAD-CANCELLED the current thread was cancelled
+    @throw TREESITTER-QUERY-ERROR a pattern of a predicate cannot be searched for
 
     @par Example:
     @code{.py}

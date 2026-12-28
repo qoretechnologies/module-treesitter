@@ -11,8 +11,8 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-treesitter-module
-Version: 1.0.0
-Release: 2%{?dist}
+Version: 1.0.1
+Release: 1%{?dist}
 Summary: Incremental syntax parsing and queries for Qore
 License: LGPL-2.1-or-later AND LGPL-2.1-only AND MIT
 URL: https://github.com/qoretechnologies/module-treesitter
@@ -165,6 +165,9 @@ QORE_TREESITTER_QUERY_DIR=$PWD/build/queries /usr/bin/qore -b --enable-debug \
 %endif
 
 %changelog
+* Tue Dec 29 2026 David Nichols <david@qore.org> - 1.0.1-1
+- Query patterns stop when the program's limits are reached.
+
 * Mon Oct 05 2026 David Nichols <david@qore.org> - 1.0.0-2
 - Preserve every grammar license path and byte while hard-linking identical notices.
 - Point repacked sources to their public OBS downloads.
