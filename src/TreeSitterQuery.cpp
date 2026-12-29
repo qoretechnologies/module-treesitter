@@ -178,6 +178,14 @@ bool TreeSitterQuery::matches(const std::string& pattern, const std::string& tex
     } catch (const TreeSitterRegexCheck::Abort&) {
         assert(*xsink);
         return false;
+    } catch (const std::regex_error&) {
+        // The libstdc++ build of std::regex stops a search that runs too long at our own stack check
+        // (TreeSitterRegexCheck::Abort, above), but libc++ instead ends such a search by throwing
+        // std::regex_error (error_complexity or error_stack).  Treat a search that the library gives up on
+        // as an error, not as a non-match, so a predicate's pattern can never silently match nothing.
+        raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR",
+            "the search for a predicate's pattern was given up as too long");
+        return false;
     }
 }
 
