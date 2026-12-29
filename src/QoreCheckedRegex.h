@@ -44,17 +44,16 @@
 #include <vector>
 
 /** @file
-    std::regex_search() recurses for each step of a search, can try a number of ways that is exponential in the size of
-    the text or of the pattern, and has neither a limit nor a callback.  Here it searches with an iterator that calls a
-    check whenever it is compared or assigned.
+    Searches with std::regex and an iterator that calls a check whenever it is compared or assigned.  The check looks at
+    the stack that is left and for a cancellation, which includes the limits of a sandbox.
 
-    The matcher of libstdc++ (bits/regex_executor.tcc) has eleven kinds of states.  It compares or assigns a position in
-    each of them before it goes deeper or gives up, with three exceptions, for which the pattern is examined when it is
-    compiled:
-    - an alternative whose first side is empty, and a lazy repeat, whose first way is to go on: a search can go through
-      any number of them one after the other; they are counted, and the stack that they need is free at each check
-    - a back reference to a group without a match, which gives up: a pattern where an exponential number of ways can end
-      there is refused
+    The matcher of libstdc++ (bits/regex_executor.tcc) compares or assigns a position in each kind of state before it
+    goes on, with three exceptions, for which the pattern is examined when it is compiled:
+    - an alternative whose first side is empty, and a lazy repeat: they are counted, and the stack for them is free at
+      each check
+    - a back reference to a group without a match: a pattern that has a back reference and more than
+      QoreCheckedRegex::MaxBlankWithBackref alternatives whose two sides begin without a check is refused, so that the
+      next check always comes soon
 
     This was read in libstdc++ 14 and measured with it: 112 bytes of the stack for each uncounted branch.  The case "the
     stack counted for a search is enough" in examples/test/modules/json/JsonSchemaPatternLimits.qtest fails if another
@@ -67,7 +66,7 @@
 struct QoreRegexBranches {
     //! The most branches that a search can go through one after the other, after the expansion of counted repeats
     size_t unchecked = 0;
-    //! The alternatives with two sides that begin without a check; each one doubles the number of ways
+    //! The alternatives with two sides that begin without a check
     size_t blank = 0;
     //! The pattern has a back reference
     bool backref = false;
@@ -274,7 +273,7 @@ struct QoreRegexSearchState {
 //! Checks the stack below the current position and for a cancellation; see QoreCheckedRegex for Check
 template <typename Check>
 __attribute__((noinline)) void qore_regex_check(QoreRegexSearchState& state, uintptr_t pos) {
-    // first, as both checks can throw: the counter stays in the thread for the next search, which would go on from 0
+    // first, as both checks can throw: the counter stays in the thread, so it is set again in either case
     if (!state.left) {
         state.left = 100;
         Check::cancel();
@@ -389,7 +388,7 @@ public:
 private:
     //! The stack that a search needs for one branch, with a reserve (112 bytes with libstdc++)
     static constexpr size_t BranchStack = 192;
-    //! The most blank alternatives in a pattern with a back reference: 65536 ways without a check
+    //! The most blank alternatives in a pattern with a back reference, so that the next check comes soon
     static constexpr size_t MaxBlankWithBackref = 16;
 
     //! Sets the state of the current thread for the time of a search
