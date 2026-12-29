@@ -124,7 +124,7 @@ inline QoreRegexBranches qore_count_regex_branches(const char* p, size_t len) {
                 add(g, 0, true);
                 continue;
             case '[':
-                // the first character is part of the class, also "]" (after "^")
+                // to the first "]": "[]" is the empty class in ECMAScript, and "[^]" the one of all characters
                 ++i;
                 if (i < len && p[i] == '^') {
                     ++i;
@@ -274,14 +274,15 @@ struct QoreRegexSearchState {
 //! Checks the stack below the current position and for a cancellation; see QoreCheckedRegex for Check
 template <typename Check>
 __attribute__((noinline)) void qore_regex_check(QoreRegexSearchState& state, uintptr_t pos) {
+    // first, as both checks can throw: the counter stays in the thread for the next search, which would go on from 0
+    if (!state.left) {
+        state.left = 100;
+        Check::cancel();
+    }
     if (pos < state.checked) {
         // for all positions of the next step too, so that a deep search checks the stack once for each step
         Check::stack(state.reserve + QORE_REGEX_STACK_STEP);
         state.checked = pos - QORE_REGEX_STACK_STEP;
-    }
-    if (!state.left) {
-        state.left = 100;
-        Check::cancel();
     }
 }
 

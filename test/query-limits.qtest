@@ -30,6 +30,7 @@ class QueryLimitsTest inherits QUnit::Test {
         addTestCase("patterns with many repeats", \repeatTest());
         addTestCase("patterns that are not valid or refused", \refusedTest());
         addTestCase("the time limit of a sandbox", \timeTest());
+        addTestCase("a search can be cancelled after others ended with the limit of the stack", \cancelTest());
         addTestCase("a thread uses a query while another one searches", \threadTest());
         set_return_value(main());
     }
@@ -174,6 +175,40 @@ class QueryLimitsTest inherits QUnit::Test {
                 assertEq(1, p.callFunction("test", i.key, "Ab"));
             }
         }
+    }
+
+    cancelTest() {
+        list<TreeSitterQuery> deep = map query($1), ("(A|C)*b", "(?:A|C)*b", "(A|C|D)*b", "(A)*b", "(A*)*b");
+        TreeSitterQuery q = query(Endless);
+        # it takes seconds, and ends if nothing stops it
+        TreeSitterNode slow = root(strmul("A", 24));
+        Queue errors();
+        Queue result();
+        int old = set_default_thread_stack_size(SmallStack);
+        on_exit set_default_thread_stack_size(old);
+        int tid = background sub () {
+            try {
+                int count = 0;
+                # the characters before the deep part change the number of steps to the error, so that it comes at many
+                # positions between two checks for a cancellation, also right at one
+                for (int i = 0; i < 1000; ++i) {
+                    try {
+                        deep[i % 5].captures(root(strmul("D", i / 5) + strmul("A", 10000)));
+                    } catch (hash<ExceptionInfo> ex) {
+                        count += ex.err == "STACK-LIMIT-EXCEEDED" ? 1 : 0;
+                    }
+                }
+                errors.push(count);
+                result.push(q.captures(slow).size());
+            } catch (hash<ExceptionInfo> ex) {
+                result.push(ex.err);
+            }
+        }();
+        assertEq(1000, errors.get());
+        # the search has begun, or begins soon; the result is the same in either case
+        usleep(200ms);
+        cancel_thread(tid, "the test is done");
+        assertEq("THREAD-CANCELLED", result.get());
     }
 
     threadTest() {

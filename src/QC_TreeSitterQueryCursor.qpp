@@ -101,6 +101,10 @@ while (*hash<auto> match = qcursor.nextMatch()) {
     }
 }
     @endcode
+
+    @throw STACK-LIMIT-EXCEEDED a pattern or a text needs more stack than the current thread has
+    @throw THREAD-CANCELLED the current thread was cancelled
+    @throw TREESITTER-QUERY-ERROR a pattern of a predicate cannot be searched for
 */
 *hash<auto> TreeSitterQueryCursor::nextMatch() {
     QoreHashNode* result = qcursor->nextMatch(xsink);
@@ -125,6 +129,10 @@ while (*hash<auto> cap = qcursor.nextCapture()) {
            cap.node.start_byte, cap.node.end_byte);
 }
     @endcode
+
+    @throw STACK-LIMIT-EXCEEDED a pattern or a text needs more stack than the current thread has
+    @throw THREAD-CANCELLED the current thread was cancelled
+    @throw TREESITTER-QUERY-ERROR a pattern of a predicate cannot be searched for
 */
 *hash<auto> TreeSitterQueryCursor::nextCapture() {
     QoreHashNode* result = qcursor->nextCapture(xsink);
