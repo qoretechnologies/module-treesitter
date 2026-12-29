@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(qore-treesitter-module VERSION 1.0.1)
+project(qore-treesitter-module VERSION 1.0.2)
 
 set(VERSION_MAJOR 1)
 set(VERSION_MINOR 0)
-set(VERSION_PATCH 1)
+set(VERSION_PATCH 2)
 
 set(PROJECT_VERSION "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")
 

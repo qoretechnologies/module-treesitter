@@ -121,9 +121,13 @@ TreeSitterQuery::copy() {
     valid matches nothing. One that has a back reference can have no more than 16 alternatives whose two sides are both
     empty, such as <tt>(?:|)</tt>, after the expansion of its counted repeats.
 
+    @note On macOS a \c \#match? or \c \#not-match? pattern with nested repetition can take very long over a long name
+    and is stopped there neither by a time limit nor by a cancellation; such a search ends only when it completes, when
+    the stack is exhausted, or when the library gives it up with a \c TREESITTER-QUERY-ERROR exception.
+
     @throw STACK-LIMIT-EXCEEDED a pattern or a text needs more stack than the current thread has
     @throw THREAD-CANCELLED the current thread was cancelled
-    @throw TREESITTER-QUERY-ERROR a pattern of a predicate cannot be searched for
+    @throw TREESITTER-QUERY-ERROR a pattern of a predicate cannot be searched for, or a search for it was given up as too long
 
     @par Example:
     @code{.py}
@@ -164,9 +168,13 @@ list<hash<auto>> TreeSitterQuery::execute(TreeSitterNode[TreeSitterNode] node) {
     valid matches nothing. One that has a back reference can have no more than 16 alternatives whose two sides are both
     empty, such as <tt>(?:|)</tt>, after the expansion of its counted repeats.
 
+    @note On macOS a \c \#match? or \c \#not-match? pattern with nested repetition can take very long over a long name
+    and is stopped there neither by a time limit nor by a cancellation; such a search ends only when it completes, when
+    the stack is exhausted, or when the library gives it up with a \c TREESITTER-QUERY-ERROR exception.
+
     @throw STACK-LIMIT-EXCEEDED a pattern or a text needs more stack than the current thread has
     @throw THREAD-CANCELLED the current thread was cancelled
-    @throw TREESITTER-QUERY-ERROR a pattern of a predicate cannot be searched for
+    @throw TREESITTER-QUERY-ERROR a pattern of a predicate cannot be searched for, or a search for it was given up as too long
 
     @par Example:
     @code{.py}
