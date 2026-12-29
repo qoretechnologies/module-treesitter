@@ -12,7 +12,7 @@ No network access, npm or grammar generation occurs during the RPM build.
 Prepare a pinned source bundle from qore-packaging::
 
     python3 tools/packaging.py prepare --repo ../module-treesitter --ref COMMIT \
-      --name qore-treesitter-module --version 1.0.1 \
+      --name qore-treesitter-module --version 1.0.2 \
       --spec qore-treesitter-module.spec --vendor-manifest rpm/vendor-sources.json \
       --cache cache --output work/treesitter-source
     python3 tools/build-local.py --source work/treesitter-source \

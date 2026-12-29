@@ -172,6 +172,7 @@ class QueryLimitsTest inherits QUnit::Test {
             assertThrows("SANDBOX-TIMEOUT", \p.callFunction(), ("test", i.key, i.value), i.key);
             if (i.key == Endless) {
                 # with little to do, the call ends
+                sm.setWallTimeLimit(60000);
                 assertEq(1, p.callFunction("test", i.key, "Ab"));
             }
         }

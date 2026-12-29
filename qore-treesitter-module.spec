@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-treesitter-module
-Version: 1.0.1
+Version: 1.0.2
 Release: 1%{?dist}
 Summary: Incremental syntax parsing and queries for Qore
 License: LGPL-2.1-or-later AND LGPL-2.1-only AND MIT
@@ -165,6 +165,9 @@ QORE_TREESITTER_QUERY_DIR=$PWD/build/queries /usr/bin/qore -b --enable-debug \
 %endif
 
 %changelog
+* Tue Dec 29 2026 David Nichols <david@qore.org> - 1.0.2-1
+- Patterns stop at the stack limit also in builds made with clang.
+
 * Tue Dec 29 2026 David Nichols <david@qore.org> - 1.0.1-1
 - Query patterns stop when the program's limits are reached.
 

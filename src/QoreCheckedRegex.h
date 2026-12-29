@@ -235,21 +235,31 @@ inline QoreRegexBranches qore_count_regex_branches(const char* p, size_t len) {
     return rv;
 }
 
+//! The reserve of the stack check: the one of Qore for a platform that sets none is 8 KB
+#ifdef QORE_STACK_GUARD
+constexpr size_t QORE_REGEX_STACK_GUARD = QORE_STACK_GUARD;
+#else
+constexpr size_t QORE_REGEX_STACK_GUARD = 8192;
+#endif
+
 //! The size of one step of qore_regex_check_stack(): smaller than the reserve of the stack check
-constexpr size_t QORE_REGEX_STACK_STEP = 8192;
+constexpr size_t QORE_REGEX_STACK_STEP = QORE_REGEX_STACK_GUARD >= 16384 ? 8192 : QORE_REGEX_STACK_GUARD / 2;
+static_assert(QORE_REGEX_STACK_STEP < QORE_REGEX_STACK_GUARD, "a step can go over the end of the stack");
 
 //! Returns -1 with an exception raised if \a bytes more of the stack cannot be used
 /** Uses the stack in steps with a check in each one, so that it never goes over the end
 */
 inline __attribute__((noinline)) int qore_regex_check_stack(size_t bytes, ExceptionSink* xsink) {
-    volatile char step[QORE_REGEX_STACK_STEP];
-    step[0] = 0;
+    char step[QORE_REGEX_STACK_STEP];
+    // the compiler must assume that all of it is used: clang keeps only the elements that are used of a local array,
+    // also of a volatile one, so that a step would need nearly no stack
+    __asm__ volatile("" : : "r"(step) : "memory");
     int rc = q_check_stack(xsink);
     if (!rc && bytes > QORE_REGEX_STACK_STEP) {
         rc = qore_regex_check_stack(bytes - QORE_REGEX_STACK_STEP, xsink);
     }
     // used after the call, so that it is not made a jump, which would use no stack
-    step[QORE_REGEX_STACK_STEP - 1] = step[0];
+    __asm__ volatile("" : : "r"(step) : "memory");
     return rc;
 }
 
