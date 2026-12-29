@@ -50,7 +50,10 @@ QoreHashNode* TreeSitterQueryCursor::nextMatch(ExceptionSink* xsink) {
         if (!(checked++ % 100) && qore_check_cancel(xsink, "iterating tree-sitter query results")) {
             return nullptr;
         }
-        if (!query->evaluatePredicates(match.pattern_index, match, tree->getSource())) {
+        if (!query->evaluatePredicates(match.pattern_index, match, tree->getSource(), xsink)) {
+            if (*xsink) {
+                return nullptr;
+            }
             continue;
         }
 
@@ -103,7 +106,10 @@ QoreHashNode* TreeSitterQueryCursor::nextCapture(ExceptionSink* xsink) {
         if (!(checked++ % 100) && qore_check_cancel(xsink, "iterating tree-sitter query results")) {
             return nullptr;
         }
-        if (!query->evaluatePredicates(match.pattern_index, match, tree->getSource())) {
+        if (!query->evaluatePredicates(match.pattern_index, match, tree->getSource(), xsink)) {
+            if (*xsink) {
+                return nullptr;
+            }
             ts_query_cursor_remove_match(cursor, match.id);
             continue;
         }

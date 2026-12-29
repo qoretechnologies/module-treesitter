@@ -22,6 +22,64 @@
 
 #include "TreeSitterQuery.h"
 
+#include <cassert>
+#include <stdexcept>
+
+namespace {
+// the exception sink of the predicate in evaluation in this thread
+thread_local ExceptionSink* regex_xsink = nullptr;
+// the state of the search in progress in this thread
+thread_local QoreRegexSearchState regex_state;
+
+// deletes a query cursor when it goes out of scope
+struct CursorDeleter {
+    void operator()(TSQueryCursor* cursor) const {
+        ts_query_cursor_delete(cursor);
+    }
+};
+typedef std::unique_ptr<TSQueryCursor, CursorDeleter> CursorHolder;
+
+// returns true with an exception raised for a cancellation; for each step of a loop, checks in each 100th
+bool check_loop(unsigned& count, ExceptionSink* xsink) {
+    return !(count++ % 100) && qore_check_cancel(xsink, "iterating tree-sitter query results");
+}
+}
+
+TreeSitterRegexCheck::Helper::Helper(ExceptionSink* xsink) : old(regex_xsink) {
+    regex_xsink = xsink;
+}
+
+TreeSitterRegexCheck::Helper::~Helper() {
+    regex_xsink = old;
+}
+
+void TreeSitterRegexCheck::compile(const char* pattern, size_t len) {
+    assert(regex_xsink);
+    if (qore_check_cancel(regex_xsink, "compiling a tree-sitter query pattern")
+        || qore_regex_check_stack(qore_regex_compile_stack(pattern, len), regex_xsink)) {
+        throw Abort();
+    }
+}
+
+QoreRegexSearchState& TreeSitterRegexCheck::state() {
+    return regex_state;
+}
+
+// the stack is that of the thread, so it is checked also when no sandbox governs the call
+void TreeSitterRegexCheck::stack(size_t bytes) {
+    assert(regex_xsink);
+    if (qore_regex_check_stack(bytes, regex_xsink)) {
+        throw Abort();
+    }
+}
+
+void TreeSitterRegexCheck::cancel() {
+    assert(regex_xsink);
+    if (qore_check_cancel(regex_xsink, "matching a tree-sitter query pattern")) {
+        throw Abort();
+    }
+}
+
 TreeSitterQuery::TreeSitterQuery(const char* lang_name, const char* query_source, ExceptionSink* xsink)
     : query(nullptr), language(nullptr), source(query_source) {
 
@@ -82,6 +140,47 @@ std::string TreeSitterQuery::getNodeText(TSNode node, const std::string& src) {
     return src.substr(start, end - start);
 }
 
+std::shared_ptr<const TreeSitterQuery::Regex> TreeSitterQuery::getRegex(const std::string& pattern,
+        ExceptionSink* xsink) const {
+    {
+        std::lock_guard<std::mutex> lock(regex_cache_mutex);
+        auto i = regex_cache.find(pattern);
+        if (i != regex_cache.end()) {
+            return i->second;
+        }
+    }
+    // compiled without the lock: this can take long, and other threads can use the query meanwhile
+    std::shared_ptr<const Regex> regex;
+    try {
+        regex = std::make_shared<const Regex>(pattern.data(), pattern.size());
+    } catch (const TreeSitterRegexCheck::Abort&) {
+        assert(*xsink);
+        return nullptr;
+    } catch (const std::regex_error&) {
+        // an invalid pattern matches nothing
+    } catch (const std::invalid_argument& e) {
+        raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR", "cannot search for the pattern of a predicate: %s",
+            e.what());
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(regex_cache_mutex);
+    return regex_cache.emplace(pattern, regex).first->second;
+}
+
+bool TreeSitterQuery::matches(const std::string& pattern, const std::string& text, ExceptionSink* xsink) const {
+    TreeSitterRegexCheck::Helper helper(xsink);
+    std::shared_ptr<const Regex> regex = getRegex(pattern, xsink);
+    if (!regex) {
+        return false;
+    }
+    try {
+        return regex->search(text.data(), text.size());
+    } catch (const TreeSitterRegexCheck::Abort&) {
+        assert(*xsink);
+        return false;
+    }
+}
+
 void TreeSitterQuery::applyCursorSettings(TSQueryCursor* cursor) const {
     if (has_byte_range) {
         ts_query_cursor_set_byte_range(cursor, byte_range_start, byte_range_end);
@@ -95,7 +194,7 @@ void TreeSitterQuery::applyCursorSettings(TSQueryCursor* cursor) const {
 }
 
 bool TreeSitterQuery::evaluatePredicates(uint32_t pattern_index, const TSQueryMatch& match,
-                                          const std::string& src,
+                                          const std::string& src, ExceptionSink* xsink,
                                           const QoreHashNode* metadata) const {
     if (!query) {
         return true;
@@ -196,18 +295,9 @@ bool TreeSitterQuery::evaluatePredicates(uint32_t pattern_index, const TSQueryMa
             }
             std::string text = getCaptureText(args[0].value_id);
             std::string pattern = getStringValue(args[1].value_id);
-            bool matched = false;
-            try {
-                std::lock_guard<std::mutex> lock(regex_cache_mutex);
-                auto cache_it = regex_cache.find(pattern);
-                if (cache_it == regex_cache.end()) {
-                    regex_cache.emplace(pattern, std::regex(pattern, std::regex::ECMAScript));
-                    cache_it = regex_cache.find(pattern);
-                }
-                matched = std::regex_search(text, cache_it->second);
-            } catch (const std::regex_error&) {
-                // Invalid regex - treat as non-matching
-                matched = false;
+            bool matched = matches(pattern, text, xsink);
+            if (*xsink) {
+                return false;
             }
             if (predicate == "match?" && !matched) {
                 return false;
@@ -401,7 +491,9 @@ QoreHashNode* TreeSitterQuery::resolveLocals(const char* lang_name, TreeSitterNo
 
     const std::string& src = node->getSource();
 
-    TSQueryCursor* cursor = ts_query_cursor_new();
+    CursorHolder holder(ts_query_cursor_new());
+    TSQueryCursor* cursor = holder.get();
+    unsigned checked = 0;
     ts_query_cursor_exec(cursor, locals_query.getQuery(), node->getNode());
 
     struct ScopeInfo {
@@ -420,6 +512,9 @@ QoreHashNode* TreeSitterQuery::resolveLocals(const char* lang_name, TreeSitterNo
 
     TSQueryMatch match;
     while (ts_query_cursor_next_match(cursor, &match)) {
+        if (check_loop(checked, xsink)) {
+            return nullptr;
+        }
         for (uint16_t i = 0; i < match.capture_count; i++) {
             uint32_t cname_len;
             const char* cap_name = ts_query_capture_name_for_id(locals_query.getQuery(),
@@ -451,14 +546,18 @@ QoreHashNode* TreeSitterQuery::resolveLocals(const char* lang_name, TreeSitterNo
         }
     }
 
-    ts_query_cursor_delete(cursor);
-
-    QoreListNode* local_ranges = new QoreListNode(autoTypeInfo);
+    ReferenceHolder<QoreListNode> local_ranges(new QoreListNode(autoTypeInfo), xsink);
     for (const auto& ref : references) {
         bool is_local = false;
         for (const auto& scope : scopes) {
+            if (check_loop(checked, xsink)) {
+                return nullptr;
+            }
             if (ref.start_byte >= scope.start_byte && ref.end_byte <= scope.end_byte) {
                 for (const auto& def : scope.definitions) {
+                    if (check_loop(checked, xsink)) {
+                        return nullptr;
+                    }
                     if (def == ref.name) {
                         is_local = true;
                         break;
@@ -478,7 +577,7 @@ QoreHashNode* TreeSitterQuery::resolveLocals(const char* lang_name, TreeSitterNo
     }
 
     QoreHashNode* metadata = new QoreHashNode(autoTypeInfo);
-    metadata->setKeyValue("local", local_ranges, xsink);
+    metadata->setKeyValue("local", local_ranges.release(), xsink);
     return metadata;
 }
 
@@ -490,15 +589,23 @@ QoreListNode* TreeSitterQuery::execute(TreeSitterNode* node, ExceptionSink* xsin
 
     const std::string& src = node->getSource();
 
-    TSQueryCursor* cursor = ts_query_cursor_new();
+    CursorHolder holder(ts_query_cursor_new());
+    TSQueryCursor* cursor = holder.get();
+    unsigned checked = 0;
     ts_query_cursor_exec(cursor, query, node->getNode());
     applyCursorSettings(cursor);
 
-    QoreListNode* matches = new QoreListNode(autoTypeInfo);
+    ReferenceHolder<QoreListNode> matches(new QoreListNode(autoTypeInfo), xsink);
     TSQueryMatch match;
 
     while (ts_query_cursor_next_match(cursor, &match)) {
-        if (!evaluatePredicates(match.pattern_index, match, src, metadata)) {
+        if (check_loop(checked, xsink)) {
+            return nullptr;
+        }
+        if (!evaluatePredicates(match.pattern_index, match, src, xsink, metadata)) {
+            if (*xsink) {
+                return nullptr;
+            }
             continue;
         }
 
@@ -526,8 +633,7 @@ QoreListNode* TreeSitterQuery::execute(TreeSitterNode* node, ExceptionSink* xsin
         matches->push(match_hash, xsink);
     }
 
-    ts_query_cursor_delete(cursor);
-    return matches;
+    return matches.release();
 }
 
 QoreListNode* TreeSitterQuery::captures(TreeSitterNode* node, ExceptionSink* xsink,
@@ -538,16 +644,24 @@ QoreListNode* TreeSitterQuery::captures(TreeSitterNode* node, ExceptionSink* xsi
 
     const std::string& src = node->getSource();
 
-    TSQueryCursor* cursor = ts_query_cursor_new();
+    CursorHolder holder(ts_query_cursor_new());
+    TSQueryCursor* cursor = holder.get();
+    unsigned checked = 0;
     ts_query_cursor_exec(cursor, query, node->getNode());
     applyCursorSettings(cursor);
 
-    QoreListNode* all_captures = new QoreListNode(autoTypeInfo);
+    ReferenceHolder<QoreListNode> all_captures(new QoreListNode(autoTypeInfo), xsink);
     TSQueryMatch match;
     uint32_t capture_index;
 
     while (ts_query_cursor_next_capture(cursor, &match, &capture_index)) {
-        if (!evaluatePredicates(match.pattern_index, match, src, metadata)) {
+        if (check_loop(checked, xsink)) {
+            return nullptr;
+        }
+        if (!evaluatePredicates(match.pattern_index, match, src, xsink, metadata)) {
+            if (*xsink) {
+                return nullptr;
+            }
             ts_query_cursor_remove_match(cursor, match.id);
             continue;
         }
@@ -569,8 +683,7 @@ QoreListNode* TreeSitterQuery::captures(TreeSitterNode* node, ExceptionSink* xsi
         all_captures->push(capture_hash, xsink);
     }
 
-    ts_query_cursor_delete(cursor);
-    return all_captures;
+    return all_captures.release();
 }
 
 uint32_t TreeSitterQuery::getPatternCount() const {

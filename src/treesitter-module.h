@@ -32,7 +32,7 @@
 #include <mutex>
 
 // Module version
-#define TREESITTER_MODULE_VERSION "1.0.0"
+#define TREESITTER_MODULE_VERSION "1.0.1"
 
 // Forward declarations
 class TreeSitterParser;
