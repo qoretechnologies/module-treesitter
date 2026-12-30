@@ -65,13 +65,13 @@ qclass TreeSitterQuery [arg=TreeSitterQuery* query; ns=TreeSitter; vparent=Qore:
     @par Example:
     @code{.py}
 # Query to find all string literals
-TreeSitterQuery query("python", "(string) @str");
+TreeSitterQuery strings("python", "(string) @str");
 
 # Query to find all function calls
-TreeSitterQuery query("python", "(call function: (identifier) @func_name) @call");
+TreeSitterQuery calls("python", "(call function: (identifier) @func_name) @call");
 
 # Query to find all imports
-TreeSitterQuery query("python", "(import_statement) @import");
+TreeSitterQuery imports("python", "(import_statement) @import");
     @endcode
 */
 TreeSitterQuery::constructor(string language, string pattern) [flags=NAMED_ARGS] {
