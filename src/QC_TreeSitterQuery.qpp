@@ -57,17 +57,19 @@ qclass TreeSitterQuery [arg=TreeSitterQuery* query; ns=TreeSitter; vparent=Qore:
 
 //! Create a query for the given language
 /** @param language the language name (e.g., "python", "java")
-    @param pattern the S-expression query pattern
+    @param pattern the S-expression query pattern; non-UTF-8 strings are converted to UTF-8 before compilation
 
     Regular expression patterns in \c \#match? and \c \#not-match? predicates are compiled with PCRE2 when the query
-    is created (using UTF-8 mode with \c PCRE2_NEVER_BACKSLASH_C, \c PCRE2_DOLLAR_ENDONLY,
-    \c PCRE2_ALLOW_EMPTY_CLASS, and \c PCRE2_MATCH_UNSET_BACKREF, and ASCII \c \\d, \c \\w, \c \\s). A pattern that
-    cannot be compiled raises \c TREESITTER-QUERY-ERROR with the pattern, PCRE2's message, and the error offset.
-    Compilation enforces a maximum pattern length of 65,536 bytes and a maximum parentheses nesting depth of 250.
+    is created (using UTF-8 mode with \c PCRE2_MATCH_INVALID_UTF, \c PCRE2_NEVER_BACKSLASH_C,
+    \c PCRE2_DOLLAR_ENDONLY, \c PCRE2_ALLOW_EMPTY_CLASS, and \c PCRE2_MATCH_UNSET_BACKREF, and ASCII \c \\d,
+    \c \\w, \c \\s). A pattern that cannot be compiled raises \c TREESITTER-QUERY-ERROR with the pattern, PCRE2's
+    message, and the error offset. Compilation enforces a maximum pattern length of 65,536 bytes and a maximum
+    parentheses nesting depth of 250.
 
     @throw TREESITTER-LANGUAGE-ERROR if the language is not supported
     @throw TREESITTER-QUERY-ERROR if the query syntax is invalid or a \c \#match? / \c \#not-match? regular
     expression cannot be compiled or exceeds compilation limits
+    @throw ENCODING-CONVERSION-ERROR if \a pattern cannot be converted to UTF-8
     @throw THREAD-CANCELLED if the current thread was cancelled during compilation
     @throw SANDBOX-TIMEOUT if a sandbox wall-time limit expired during compilation
 
@@ -84,8 +86,12 @@ TreeSitterQuery imports("python", "(import_statement) @import");
     @endcode
 */
 TreeSitterQuery::constructor(string language, string pattern) [flags=NAMED_ARGS] {
+    TempEncodingHelper utf8_pattern(pattern, QCS_UTF8, xsink);
+    if (*xsink) {
+        return;
+    }
     ReferenceHolder<TreeSitterQuery> holder(
-        new TreeSitterQuery(language->c_str(), pattern->c_str(), xsink), xsink);
+        new TreeSitterQuery(language->c_str(), utf8_pattern->c_str(), utf8_pattern->size(), xsink), xsink);
     if (*xsink) {
         return;
     }
@@ -127,16 +133,19 @@ TreeSitterQuery::copy() {
     fail predicates are filtered out.
 
     @note The regular expressions of \c \#match? and \c \#not-match? are PCRE2 regular expressions compiled in UTF-8
-    mode (\c PCRE2_UTF | \c PCRE2_NEVER_BACKSLASH_C | \c PCRE2_DOLLAR_ENDONLY | \c PCRE2_ALLOW_EMPTY_CLASS |
-    \c PCRE2_MATCH_UNSET_BACKREF) with ASCII \c \\d, \c \\w, and \c \\s. Searches run identically on Linux and macOS
-    with explicit limits (match limit 10,000,000; backtracking depth limit 10,000; heap limit 20,000 KiB; compile-time
-    pattern length limit 65,536 bytes and parentheses nesting depth limit 250; embedded \c (*LIMIT_MATCH=...) verbs can
-    only lower these limits) and periodic in-search checks for sandbox time limits and thread cancellation.
+    mode (\c PCRE2_UTF | \c PCRE2_MATCH_INVALID_UTF | \c PCRE2_NEVER_BACKSLASH_C | \c PCRE2_DOLLAR_ENDONLY |
+    \c PCRE2_ALLOW_EMPTY_CLASS | \c PCRE2_MATCH_UNSET_BACKREF) with ASCII \c \\d, \c \\w, and \c \\s. Invalid UTF-8
+    bytes in a node's text are skipped (never matched across) rather than aborting the query. Searches run identically
+    on Linux and macOS with explicit limits (match limit 10,000,000; heap limit 20,000 KiB; backtracking depth limit
+    10,000,000 so the heap limit governs deep recursion while linear repeated-group patterns on long tokens succeed;
+    compile-time pattern length limit 65,536 bytes and parentheses nesting depth limit 250; embedded
+    \c (*LIMIT_MATCH=...) verbs can only lower these limits) and periodic in-search checks for sandbox time limits
+    and thread cancellation.
 
     @throw SANDBOX-TIMEOUT the sandbox wall-time limit was exceeded while iterating or matching a predicate pattern
     @throw THREAD-CANCELLED the current thread was cancelled while iterating or matching a predicate pattern
-    @throw TREESITTER-QUERY-ERROR a predicate search exceeded a PCRE2 resource limit or encountered an invalid UTF-8
-    subject or other PCRE2 matching error
+    @throw TREESITTER-QUERY-ERROR a predicate search exceeded a PCRE2 resource limit or encountered a PCRE2 matching
+    error
 
     @par Example:
     @code{.py}
@@ -174,16 +183,19 @@ list<hash<auto>> TreeSitterQuery::execute(TreeSitterNode[TreeSitterNode] node) {
     matches that fail predicates are filtered out.
 
     @note The regular expressions of \c \#match? and \c \#not-match? are PCRE2 regular expressions compiled in UTF-8
-    mode (\c PCRE2_UTF | \c PCRE2_NEVER_BACKSLASH_C | \c PCRE2_DOLLAR_ENDONLY | \c PCRE2_ALLOW_EMPTY_CLASS |
-    \c PCRE2_MATCH_UNSET_BACKREF) with ASCII \c \\d, \c \\w, and \c \\s. Searches run identically on Linux and macOS
-    with explicit limits (match limit 10,000,000; backtracking depth limit 10,000; heap limit 20,000 KiB; compile-time
-    pattern length limit 65,536 bytes and parentheses nesting depth limit 250; embedded \c (*LIMIT_MATCH=...) verbs can
-    only lower these limits) and periodic in-search checks for sandbox time limits and thread cancellation.
+    mode (\c PCRE2_UTF | \c PCRE2_MATCH_INVALID_UTF | \c PCRE2_NEVER_BACKSLASH_C | \c PCRE2_DOLLAR_ENDONLY |
+    \c PCRE2_ALLOW_EMPTY_CLASS | \c PCRE2_MATCH_UNSET_BACKREF) with ASCII \c \\d, \c \\w, and \c \\s. Invalid UTF-8
+    bytes in a node's text are skipped (never matched across) rather than aborting the query. Searches run identically
+    on Linux and macOS with explicit limits (match limit 10,000,000; heap limit 20,000 KiB; backtracking depth limit
+    10,000,000 so the heap limit governs deep recursion while linear repeated-group patterns on long tokens succeed;
+    compile-time pattern length limit 65,536 bytes and parentheses nesting depth limit 250; embedded
+    \c (*LIMIT_MATCH=...) verbs can only lower these limits) and periodic in-search checks for sandbox time limits
+    and thread cancellation.
 
     @throw SANDBOX-TIMEOUT the sandbox wall-time limit was exceeded while iterating or matching a predicate pattern
     @throw THREAD-CANCELLED the current thread was cancelled while iterating or matching a predicate pattern
-    @throw TREESITTER-QUERY-ERROR a predicate search exceeded a PCRE2 resource limit or encountered an invalid UTF-8
-    subject or other PCRE2 matching error
+    @throw TREESITTER-QUERY-ERROR a predicate search exceeded a PCRE2 resource limit or encountered a PCRE2 matching
+    error
 
     @par Example:
     @code{.py}

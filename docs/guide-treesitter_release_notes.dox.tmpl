@@ -6,21 +6,26 @@
 
     @section treesitter_v1_1_0 treesitter Module Version 1.1.0
     - \c \#match? and \c \#not-match? query predicates now use PCRE2 instead of \c std::regex, with identical limits,
-      errors, sandbox timeout checks, and thread cancellation checks on Linux and macOS (match limit 10,000,000;
-      backtracking depth limit 10,000; heap limit 20,000 KiB; compile-time max pattern length 65,536 bytes and
-      parentheses nesting depth 250; embedded \c (*LIMIT_MATCH=...) verbs can only lower limits). Linear matches on
-      long identifiers no longer fail with \c STACK-LIMIT-EXCEEDED.
+      errors, sandbox timeout checks, and thread cancellation checks on Linux and macOS (match limit 10,000,000; heap
+      limit 20,000 KiB; backtracking depth limit 10,000,000 so the heap limit governs deep recursion while linear
+      repeated-group patterns on long tokens succeed; compile-time max pattern length 65,536 bytes and parentheses
+      nesting depth 250; embedded \c (*LIMIT_MATCH=...) verbs can only lower limits). Linear matches on long tokens no
+      longer fail with \c STACK-LIMIT-EXCEEDED.
+    - \c TreeSitterParser::parse(), \c TreeSitterParser::parseIncremental(), and \c TreeSitterQuery::constructor()
+      convert non-UTF-8 strings to UTF-8 before parsing or compiling; node byte offsets in the resulting tree are
+      those of the UTF-8 text.
     - <b>What changes for a query (ECMAScript \c std::regex to PCRE2):</b>
       - <b>Invalid patterns fail at query creation:</b> a \c \#match? or \c \#not-match? pattern that cannot be
         compiled now raises \c TREESITTER-QUERY-ERROR (including the pattern, PCRE2 message, and offset) in the
         \c TreeSitterQuery constructor instead of silently matching nothing at evaluation time.
-      - <b>UTF-8 matching:</b> patterns compile with \c PCRE2_UTF and \c PCRE2_NEVER_BACKSLASH_C (ASCII \c \\d,
-        \c \\w, \c \\s). \c \\C is rejected at compile time, and invalid UTF-8 in node text raises
-        \c TREESITTER-QUERY-ERROR.
+      - <b>UTF-8 matching:</b> patterns compile with \c PCRE2_UTF, \c PCRE2_MATCH_INVALID_UTF, and
+        \c PCRE2_NEVER_BACKSLASH_C (ASCII \c \\d, \c \\w, \c \\s). \c \\C is rejected at compile time; invalid UTF-8
+        bytes in node text are skipped (never matched across) instead of aborting the query for the whole file.
       - <b>Escapes and character classes:</b> ECMAScript \c \\uHHHH is invalid in PCRE2 (use \c \\x{HHHH}); unknown
-        ASCII letter escapes (such as \c \\q) fail to compile instead of matching literally; PCRE2 escapes (\c \\a,
-        \c \\e, \c \\A, \c \\Z, \c \\z, \c \\Q...\\E, \c \\h, \c \\v, \c \\R, \c \\X, \c \\K, \c \\p{...}/\c \\P{...})
-        and POSIX classes (\c [[:alpha:]]) are active.
+        ASCII letter escapes (such as \c \\q) fail to compile instead of matching literally; \c \\v previously matched
+        only a single vertical tab (U+000B) and is now a vertical-whitespace class matching \c \\n, \c \\r, \c \\v,
+        \c \\f, U+0085, U+2028, and U+2029; PCRE2 escapes (\c \\a, \c \\e, \c \\A, \c \\Z, \c \\z, \c \\Q...\\E,
+        \c \\h, \c \\R, \c \\X, \c \\K, \c \\p{...}/\c \\P{...}) are active.
       - <b>Dot (\c .):</b> excludes only \c \\n (matches \c \\r, U+2028, and U+2029, unlike ECMAScript).
       - <b>Kept compatible with 1.0.2:</b> \c $ matches only at the end of the text (\c PCRE2_DOLLAR_ENDONLY), empty
         character classes \c [] and \c [^] remain valid (\c PCRE2_ALLOW_EMPTY_CLASS), and backreferences to unmatched

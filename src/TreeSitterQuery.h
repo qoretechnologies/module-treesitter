@@ -38,10 +38,11 @@ class TreeSitterQuery : public AbstractPrivateData {
 public:
     //! Create a query for the given language
     /** @param language the language name
-        @param query_source the S-expression query pattern
+        @param query_source the UTF-8 S-expression query pattern
+        @param query_len the byte length of \a query_source
         @param xsink exception sink for error reporting
     */
-    DLLLOCAL TreeSitterQuery(const char* language, const char* query_source, ExceptionSink* xsink);
+    DLLLOCAL TreeSitterQuery(const char* language, const char* query_source, size_t query_len, ExceptionSink* xsink);
 
     //! Destructor
     DLLLOCAL virtual ~TreeSitterQuery();
@@ -138,7 +139,10 @@ public:
     static constexpr uint32_t RegexMatchLimit = 10000000;
 
     //! Maximum PCRE2 backtracking depth per #match? or #not-match? evaluation
-    static constexpr uint32_t RegexDepthLimit = 10000;
+    /** Set high enough that \c RegexHeapLimit (20,000 KiB) governs deep recursion while linear repeated-group
+        patterns on long tokens succeed.
+    */
+    static constexpr uint32_t RegexDepthLimit = 10000000;
 
     //! Maximum PCRE2 heap memory in KiB per #match? or #not-match? evaluation
     static constexpr uint32_t RegexHeapLimit = 20000;

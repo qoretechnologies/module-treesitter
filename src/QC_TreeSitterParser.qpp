@@ -90,11 +90,13 @@ TreeSitterParser::copy() {
 }
 
 //! Parse source code and return the syntax tree
-/** @param source the source code to parse
+/** @param source the source code to parse; non-UTF-8 strings are converted to UTF-8 before parsing, so node byte
+    offsets in the resulting tree are those of the UTF-8 text
 
     @return a TreeSitterTree object representing the parsed syntax tree
 
     @throw TREESITTER-PARSE-ERROR if parsing fails
+    @throw ENCODING-CONVERSION-ERROR if \a source cannot be converted to UTF-8
 
     @par Example:
     @code{.py}
@@ -111,12 +113,14 @@ TreeSitterTree TreeSitterParser::parse(string source) [flags=NAMED_ARGS] {
 }
 
 //! Parse source code incrementally using a previous tree
-/** @param source the new source code
+/** @param source the new source code; non-UTF-8 strings are converted to UTF-8 before parsing, so node byte
+    offsets in the resulting tree are those of the UTF-8 text
     @param old_tree the previous parse tree to reuse for incremental parsing
 
     @return a new TreeSitterTree object
 
     @throw TREESITTER-PARSE-ERROR if parsing fails
+    @throw ENCODING-CONVERSION-ERROR if \a source cannot be converted to UTF-8
 
     This method is more efficient than parse() when making small edits to the source code,
     as it can reuse parts of the old tree that haven't changed.

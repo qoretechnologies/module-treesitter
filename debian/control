@@ -5,7 +5,7 @@ Maintainer: David Nichols <david@qore.org>
 Build-Depends: debhelper-compat (= 13),
                cmake (>= 3.21),
                pkgconf,
-               libpcre2-dev,
+               libpcre2-dev (>= 10.34),
                libtree-sitter-dev (>= 0.26.5),
                libqore-dev (>= 3.0.0~),
                qore (>= 3.0.0~),

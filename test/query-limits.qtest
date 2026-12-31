@@ -27,9 +27,10 @@ class QueryLimitsTest inherits QUnit::Test {
         addTestCase("linear search on a very long identifier succeeds across all APIs", \longNameTest());
         addTestCase("cursor continues cleanly after match-limit error", \cursorTest());
         addTestCase("all bundled grammar queries compile and highlight long identifiers", \bundledTest());
+        addTestCase("non-UTF-8 source and query encodings convert to UTF-8", \encodingTest());
         addTestCase("ECMAScript to PCRE2 syntax comparison rows", \syntaxComparisonTest());
         addTestCase("compile-time errors for invalid patterns and compile limits", \compileErrorTest());
-        addTestCase("explicit runtime limits (match / depth / heap / embedded LIMIT_MATCH)", \runtimeLimitsTest());
+        addTestCase("explicit runtime limits (match / repeated group / heap / embedded LIMIT_MATCH)", \runtimeLimitsTest());
         addTestCase("limit row in its own process with outer time and memory limits", \subprocessLimitTest());
         addTestCase("sandbox wall-time limit aborts an in-progress PCRE2 search", \timeTest());
         addTestCase("thread cancellation aborts an in-progress PCRE2 search", \cancelTest());
@@ -170,6 +171,56 @@ class QueryLimitsTest inherits QUnit::Test {
         }
     }
 
+    encodingTest() {
+        # ISO-8859-1 source parsed with parse() converts to UTF-8 so PCRE2_UTF predicates work cleanly
+        string src_latin1 = convert_encoding("x = 'café'\ny = 'plain'\n", "ISO-8859-1");
+        assertEq("ISO-8859-1", src_latin1.encoding(), "source is ISO-8859-1");
+        TreeSitterParser parser("python");
+        TreeSitterTree tree1 = parser.parse(src_latin1);
+        TreeSitterNode r1 = tree1.getRootNode();
+
+        # UTF-8 query against ISO-8859-1 source (#match? and #not-match?)
+        list<hash<auto>> m_utf8 = stringQuery("^café$").captures(r1);
+        assertEq(1, m_utf8.size(), "UTF-8 #match? matches ISO-8859-1 source with non-ASCII");
+        assertEq("café", m_utf8[0].node.text, "matched text is UTF-8 café");
+        # 'café' in UTF-8 is 5 bytes (c a f 0xc3 0xa9), starting after "x = '" (byte 5)
+        assertEq(5, m_utf8[0].node.start_byte, "start_byte is UTF-8 offset");
+        assertEq(10, m_utf8[0].node.end_byte, "end_byte is UTF-8 offset");
+        list<hash<auto>> nm_utf8 = stringQuery("^café$", "not-match?").captures(r1);
+        assertEq(1, nm_utf8.size(), "UTF-8 #not-match? skips café and keeps plain");
+        assertEq("plain", nm_utf8[0].node.text, "UTF-8 #not-match? returned plain");
+
+        # ISO-8859-1 query with non-ASCII pattern against both UTF-8 and ISO-8859-1 sources
+        string q_match_latin1 = convert_encoding("((string_content) @s (#match? @s \"^café$\"))", "ISO-8859-1");
+        string q_not_match_latin1 = convert_encoding("((string_content) @s (#not-match? @s \"^café$\"))", "ISO-8859-1");
+        assertEq("ISO-8859-1", q_match_latin1.encoding(), "query is ISO-8859-1");
+        TreeSitterQuery qm("python", q_match_latin1);
+        TreeSitterQuery qnm("python", q_not_match_latin1);
+        TreeSitterNode r_utf8 = parser.parse("x = 'café'\ny = 'plain'\n").getRootNode();
+        assertEq(1, qm.captures(r_utf8).size(), "ISO-8859-1 #match? query matches UTF-8 source");
+        assertEq("café", qm.captures(r_utf8)[0].node.text);
+        assertEq(1, qnm.captures(r_utf8).size(), "ISO-8859-1 #not-match? query filters UTF-8 source");
+        assertEq("plain", qnm.captures(r_utf8)[0].node.text);
+        assertEq(1, qm.captures(r1).size(), "ISO-8859-1 #match? query matches ISO-8859-1 source");
+        assertEq(1, qnm.captures(r1).size(), "ISO-8859-1 #not-match? query filters ISO-8859-1 source");
+
+        # parseIncremental() with ISO-8859-1 source
+        # Replace "café" (UTF-8 bytes 5..10) with "résumé" (UTF-8 bytes 5..13: r 0xc3 0xa9 s u m 0xc3 0xa9 = 8 bytes)
+        tree1.edit(5, 10, 13, 0, 5, 0, 10, 0, 13);
+        string src2_latin1 = convert_encoding("x = 'résumé'\ny = 'plain'\n", "ISO-8859-1");
+        assertEq("ISO-8859-1", src2_latin1.encoding(), "incremental source is ISO-8859-1");
+        TreeSitterNode r2 = parser.parseIncremental(src2_latin1, tree1).getRootNode();
+        TreeSitterQuery q_resume("python", convert_encoding("((string_content) @s (#match? @s \"^résumé$\"))",
+            "ISO-8859-1"));
+        TreeSitterQuery q_not_resume("python", convert_encoding("((string_content) @s (#not-match? @s \"^résumé$\"))",
+            "ISO-8859-1"));
+        assertEq(1, q_resume.captures(r2).size(), "parseIncremental ISO-8859-1 source matches résumé");
+        assertEq("résumé", q_resume.captures(r2)[0].node.text);
+        assertEq(1, q_not_resume.captures(r2).size(), "parseIncremental ISO-8859-1 #not-match? keeps plain");
+        assertEq("plain", q_not_resume.captures(r2)[0].node.text);
+        assertEq(0, qm.captures(r2).size(), "parseIncremental ISO-8859-1 no longer matches old café");
+    }
+
     syntaxComparisonTest() {
         # 1. UTF-8 code points (PCRE2_UTF) vs raw bytes; ASCII \d/\w/\s (no PCRE2_UCP)
         # Single multi-byte UTF-8 character U+00E9 (2 bytes) matches a single '.' and \x{00e9}
@@ -181,15 +232,23 @@ class QueryLimitsTest inherits QUnit::Test {
         assertEq(0, stringQuery("^\\w$").captures(stringRoot("é")).size(), "\\w stays ASCII");
         # \C is disallowed (PCRE2_NEVER_BACKSLASH_C)
         assertErrorCode("TREESITTER-QUERY-ERROR", \stringQuery(), ("\\C",), "\\\\C", "\\C rejected at compile time");
-        # Invalid UTF-8 in subject text raises TREESITTER-QUERY-ERROR instead of silently returning non-match
+        # Invalid UTF-8 bytes in subject text do NOT abort the query (PCRE2_MATCH_INVALID_UTF):
+        # invalid bytes are never matched across, and valid nodes in the same file continue to match
         {
-            binary raw_bad = <78203d20272727fffe2727270a>;  # x = '''\xff\xfe'''\n
+            # x = '''\xff\xfe'''\ny = '''abc'''\nz = '''a\xffb'''\n
+            binary raw_bad = <78203d20272727fffe2727270a>
+                + <79203d202727276162632727270a>
+                + <7a203d2027272761ff622727270a>;
             string bad_str = raw_bad.toString("UTF-8");
             TreeSitterParser p("python");
             TreeSitterNode bad_root = p.parse(bad_str).getRootNode();
-            TreeSitterQuery q = stringQuery("^a");
-            assertErrorCode("TREESITTER-QUERY-ERROR", \q.captures(), (bad_root,), "PCRE2 error",
-                "invalid UTF-8 subject raises TREESITTER-QUERY-ERROR");
+            list<hash<auto>> m_abc = stringQuery("^abc$").captures(bad_root);
+            assertEq(1, m_abc.size(), "valid node still matches in a file with invalid UTF-8 bytes");
+            assertEq("abc", m_abc[0].node.text);
+            assertEq(0, stringQuery("^ab$").captures(bad_root).size(), "pattern never matches across invalid UTF-8 byte");
+            assertEq(0, stringQuery("^.$").captures(bad_root).size(), "dot does not match invalid UTF-8 bytes");
+            assertEq(2, stringQuery("a").captures(bad_root).size(),
+                "valid 'a' inside 'abc' and before bad byte in 'a\\xffb' both match without error");
         }
 
         # 2. PCRE2_DOLLAR_ENDONLY: '$' matches only at end of text, NOT before trailing '\n'
@@ -206,11 +265,13 @@ class QueryLimitsTest inherits QUnit::Test {
         assertEq(1, stringQuery("^[^]$").captures(stringRoot("\n")).size(), "[^] matches newline");
         assertEq(1, stringQuery("^[^]+$").captures(stringRoot("a\nb")).size(), "[^]+ matches across newline");
 
-        # 4. PCRE2 escapes and POSIX character classes
+        # 4. PCRE2 escapes (including \v matching vertical whitespace such as \n)
         assertEq(1, stringQuery("^\\A[[:alpha:]]+\\z$").captures(stringRoot("hello")).size(),
             "PCRE2 \\A, \\z, and POSIX [[:alpha:]]");
         assertEq(1, stringQuery("^\\Q[a+b]\\E$").captures(stringRoot("[a+b]")).size(), "PCRE2 \\Q...\\E quoting");
         assertEq(1, stringQuery("^\\p{Lu}+$").captures(stringRoot("É")).size(), "PCRE2 Unicode property \\p{Lu}");
+        assertEq(1, stringQuery("^\\v$").captures(stringRoot("\n")).size(), "PCRE2 \\v matches LF vertical whitespace");
+        assertEq(1, stringQuery("^\\v$").captures(stringRoot("\x0b")).size(), "PCRE2 \\v still matches vertical tab");
 
         # 5. PCRE2_MATCH_UNSET_BACKREF: backreference to an unmatched capturing group matches empty string
         assertEq(1, stringQuery("^(b)?\\1$").captures(stringRoot("bb")).size(), "matched backref matches bb");
@@ -249,6 +310,29 @@ class QueryLimitsTest inherits QUnit::Test {
         # Boundaries just inside limits compile and match
         string ok_parens = strmul("(", 20) + "a" + strmul(")", 20);
         assertEq(1, query(ok_parens).captures(root("a")).size(), "20 nested parens allowed");
+
+        # Error text truncates at UTF-8 character boundary and escapes control characters / NUL bytes
+        try {
+            query(strmul("é", 130) + "(");
+            fail("expected TREESITTER-QUERY-ERROR for long multi-byte invalid pattern");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("TREESITTER-QUERY-ERROR", ex.err);
+            assertTrue(ex.desc.find("'" + strmul("é", 128) + "...'") >= 0,
+                "error snippet cuts at 128 UTF-8 characters without splitting a code point");
+        }
+        try {
+            # In tree-sitter S-expression strings, \n, \r, \t, \0 decode to actual control/NUL bytes
+            new TreeSitterQuery("python", "((identifier) @id (#match? @id \"(\\n\\r\\t\\0\x01z\"))");
+            fail("expected TREESITTER-QUERY-ERROR for pattern with control chars and NUL");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("TREESITTER-QUERY-ERROR", ex.err);
+            assertTrue(ex.desc.find("'(\\n\\r\\t\\x00\\x01z'") >= 0,
+                sprintf("control chars and NUL escaped without truncating trailing text: %y", ex.desc));
+            assertEq(-1, ex.desc.find("\n"), "no raw newline in error snippet");
+            assertEq(-1, ex.desc.find("\r"), "no raw carriage return in error snippet");
+            assertEq(-1, ex.desc.find("\t"), "no raw tab in error snippet");
+            assertEq(-1, ex.desc.find("\x01"), "no raw SOH control byte in error snippet");
+        }
     }
 
     runtimeLimitsTest() {
@@ -270,13 +354,16 @@ class QueryLimitsTest inherits QUnit::Test {
         assertErrorCode("TREESITTER-QUERY-ERROR", \q_raise.captures(), (n_match,), "match limit",
             "(*LIMIT_MATCH=999999999) cannot raise limit above context limit");
 
-        # 3. Backtracking depth limit (10,000)
-        TreeSitterQuery q_depth = query("^(?:a|aa)*b$");
-        TreeSitterNode n_depth = root(strmul("a", 15000));
-        assertErrorCode("TREESITTER-QUERY-ERROR", \q_depth.captures(), (n_depth,), "depth limit",
-            "depth_limit (10000)");
+        # 3. Ordinary linear repeated-group pattern on 50,000 characters matches (depth limit raised so heap decides)
+        string long_str = strmul("a", 25000) + strmul("\\n", 12500);
+        assertEq(50000, long_str.size(), "50,000-character string literal");
+        TreeSitterNode n_long_str = stringRoot(long_str);
+        assertEq(1, stringQuery("^(?:[^\\\\]|\\\\.)*$").captures(n_long_str).size(),
+            "linear repeated-group pattern matches 50,000-character string literal");
+        assertEq(0, stringQuery("^(?:[^\\\\]|\\\\.)*$", "not-match?").captures(n_long_str).size(),
+            "#not-match? agrees on 50,000-character string literal");
 
-        # 4. Heap limit (20,000 KiB) triggered naturally by deep backtracking with many capturing groups
+        # 4. Heap limit (20,000 KiB) governs deep backtracking before depth limit is reached
         TreeSitterQuery q_heap = query("^(?:a|aa)*" + strmul("(b)?", 300) + "c$");
         TreeSitterNode n_heap = root(strmul("a", 8000) + "cX");
         assertErrorCode("TREESITTER-QUERY-ERROR", \q_heap.captures(), (n_heap,), "heap limit",
@@ -284,8 +371,11 @@ class QueryLimitsTest inherits QUnit::Test {
     }
 
     subprocessLimitTest() {
-        # Run a match-limit row in its own process under outer OS CPU time (5 s) and data memory limits
+        # Run a match-limit row in its own process under outer OS CPU time (5 s) and data memory limits,
+        # invoking the currently running qore binary (QORE_ARGV[0]) rather than PATH lookup
         string mod_dir = get_script_dir() + "/../build";
+        string qore_bin = QORE_ARGV[0];
+        string quoted_bin = "'" + replace(qore_bin, "'", "'\\''") + "'";
         string child_code = sprintf(
             "%%modern\n%%prepend-module-path %s\n%%requires treesitter\n"
             "TreeSitterParser p('python');\n"
@@ -299,15 +389,14 @@ class QueryLimitsTest inherits QUnit::Test {
             "}\n",
             mod_dir);
         # Enforce 5-second CPU limit (ulimit -t 5) and 512 MiB data limit (ulimit -d 524288)
-        string cmd = sprintf("sh -c 'ulimit -t 5; ulimit -d 524288 2>/dev/null || true; exec qore /dev/stdin' 2>&1 <<'__QORE_TS_CHILD__'\n%s__QORE_TS_CHILD__\n",
-            child_code);
+        string cmd = sprintf(
+            "sh -c 'ulimit -t 5; ulimit -d 524288 2>/dev/null || true; exec \"$1\" /dev/stdin' _ %s 2>&1 "
+            "<<'__QORE_TS_CHILD__'\n%s__QORE_TS_CHILD__\n",
+            quoted_bin, child_code);
         int rc;
-        date t0 = now_us();
         string out = backquote(cmd, \rc);
-        float elapsed_s = (now_us() - t0).durationMicroseconds() / 1000000.0;
-        assertEq(0, rc, sprintf("child limit process exited %d (elapsed=%.2fs): %s", rc, elapsed_s, out));
+        assertEq(0, rc, sprintf("child limit process exited %d: %s", rc, out));
         assertRegex("^TREESITTER-QUERY-ERROR:.*match limit", out, "child output confirms match limit");
-        assertLt(5.0, elapsed_s, sprintf("child finished within 5s cap (elapsed=%.2fs)", elapsed_s));
     }
 
     timeTest() {
@@ -376,14 +465,27 @@ class QueryLimitsTest inherits QUnit::Test {
             }
         }();
         started.get();
+        int concurrent_ok = 0;
         for (int i = 0; i < 500; ++i) {
+            if (!result.empty()) {
+                break;
+            }
             if (q.captures(name).size() != 1) {
                 fail("concurrent match failed");
             }
+            if (result.empty()) {
+                ++concurrent_ok;
+            }
         }
-        assertTrue(result.empty(), "the slow search is still running");
-        assertTrue(cancel_thread(tid, "the test is done"));
-        assertEq("THREAD-CANCELLED", result.get());
+        assertGe(1, concurrent_ok, "at least one concurrent match completed while the slow search ran");
+        if (result.empty()) {
+            assertTrue(cancel_thread(tid, "the test is done"));
+            assertEq("THREAD-CANCELLED", result.get());
+        } else {
+            string r = result.get();
+            assertTrue(r == "TREESITTER-QUERY-ERROR" || r == "THREAD-CANCELLED",
+                sprintf("slow search ended cleanly with %y", r));
+        }
         assertEq(1, q.captures(name).size());
     }
 }

@@ -30,7 +30,7 @@ endif()
 
 find_package(Qore 2.0 REQUIRED)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
+pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8>=10.34)
 
 # Check for C++11.
 include(CheckCXXCompilerFlag)

@@ -55,7 +55,7 @@ make install
 - Qore 2.0+
 - CMake 3.21+
 - C++11 compiler
-- PCRE2 (`libpcre2-8`, found via `pkg-config`)
+- PCRE2 (`libpcre2-8 >= 10.34`, found via `pkg-config`)
 - Optional system tree-sitter runtime >= 0.26.5; otherwise CMake fetches the pinned runtime
 - Qore SDK with the installed Qore grammar; SQL uses the committed generated parser
 

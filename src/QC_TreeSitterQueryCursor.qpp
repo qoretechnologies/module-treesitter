@@ -104,8 +104,8 @@ while (*hash<auto> match = qcursor.nextMatch()) {
 
     @throw SANDBOX-TIMEOUT the sandbox wall-time limit was exceeded while iterating or matching a predicate pattern
     @throw THREAD-CANCELLED the current thread was cancelled while iterating or matching a predicate pattern
-    @throw TREESITTER-QUERY-ERROR a predicate search exceeded a PCRE2 resource limit or encountered an invalid UTF-8
-    subject or other PCRE2 matching error
+    @throw TREESITTER-QUERY-ERROR a predicate search exceeded a PCRE2 resource limit or encountered a PCRE2 matching
+    error
 */
 *hash<auto> TreeSitterQueryCursor::nextMatch() {
     QoreHashNode* result = qcursor->nextMatch(xsink);
@@ -133,8 +133,8 @@ while (*hash<auto> cap = qcursor.nextCapture()) {
 
     @throw SANDBOX-TIMEOUT the sandbox wall-time limit was exceeded while iterating or matching a predicate pattern
     @throw THREAD-CANCELLED the current thread was cancelled while iterating or matching a predicate pattern
-    @throw TREESITTER-QUERY-ERROR a predicate search exceeded a PCRE2 resource limit or encountered an invalid UTF-8
-    subject or other PCRE2 matching error
+    @throw TREESITTER-QUERY-ERROR a predicate search exceeded a PCRE2 resource limit or encountered a PCRE2 matching
+    error
 */
 *hash<auto> TreeSitterQueryCursor::nextCapture() {
     QoreHashNode* result = qcursor->nextCapture(xsink);
