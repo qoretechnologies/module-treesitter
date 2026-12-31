@@ -10,6 +10,17 @@
 
 %exec-class QueryLimitsTest
 
+#! Guard environment variable ensuring a spawned child never re-executes this test binary
+const ChildGuardEnv = "QORE_TS_QUERY_LIMITS_CHILD";
+
+#! Runtime options accepted by a qcc-compiled executable before ARGV (matches Qore's TestInterpreter.qm)
+const CompiledRuntimeOptions = {
+    "-b": True,
+    "-d": True,
+    "-G": True,
+    "--enable-debug": True,
+};
+
 #! PCRE2 #match? / #not-match? predicate syntax, limits, timeout, cancellation, and concurrency
 class QueryLimitsTest inherits QUnit::Test {
     private {
@@ -21,9 +32,21 @@ class QueryLimitsTest inherits QUnit::Test {
 
         #! Exponential backtracking pattern with wider per-step work (stays in pcre2_match long enough for cancel/timeout)
         const BacktrackSlow = "^(?:[A-Z]{20}|[A-Z]{20})*b$";
+
+        #! QORE_ARGV prefix length captured before QUnit::Test mutates ARGV
+        static int initial_arg_offset = 0;
     }
 
-    constructor() : QUnit::Test("QueryLimitsTest", "1.0", \ARGV) {
+    private static string initName() {
+        initial_arg_offset = QORE_ARGV ? (QORE_ARGV.size() - (ARGV.size() ?? 0)) : 0;
+        return "QueryLimitsTest";
+    }
+
+    constructor() : QUnit::Test(QueryLimitsTest::initName(), "1.0", \ARGV) {
+        if (ENV{ChildGuardEnv}) {
+            stderr.printf("QueryLimitsTest: refusing recursive child invocation (%y)\n", QORE_ARGV[0]);
+            exit(99);
+        }
         addTestCase("linear search on a very long identifier succeeds across all APIs", \longNameTest());
         addTestCase("cursor continues cleanly after match-limit error", \cursorTest());
         addTestCase("all bundled grammar queries compile and highlight long identifiers", \bundledTest());
@@ -371,14 +394,92 @@ class QueryLimitsTest inherits QUnit::Test {
             "heap_limit (20000 KiB)");
     }
 
+    #! Returns True when running as a qcc-compiled executable rather than under the qore interpreter
+    private static bool runningCompiled() {
+        if (!QORE_ARGV) {
+            return False;
+        }
+        for (int i = 1; i < initial_arg_offset; ++i) {
+            if (!CompiledRuntimeOptions{QORE_ARGV[i]}) {
+                return False;
+            }
+        }
+        return True;
+    }
+
+    #! Resolves a command name or path to a canonical path for self-execution comparison
+    private static string canonicalExecutablePath(string path) {
+        if (path !~ /\//) {
+            *string found = trim(backquote(sprintf("command -v '%s' 2>/dev/null", replace(path, "'", "'\\''"))));
+            if (found) {
+                path = found;
+            }
+        }
+        try {
+            return realpath(path);
+        } catch (hash<ExceptionInfo> ex) {
+            return path;
+        }
+    }
+
+    #! Returns True if candidate resolves to this compiled test executable
+    private static bool isOwnExecutable(string candidate) {
+        if (!runningCompiled() || !QORE_ARGV) {
+            return False;
+        }
+        return canonicalExecutablePath(candidate) == canonicalExecutablePath(QORE_ARGV[0]);
+    }
+
+    #! Finds a real qore interpreter executable, or NOTHING if none is available (never returns the compiled test itself)
+    private static *string findQoreInterpreter() {
+        foreach *string candidate in ((ENV.QORE_BIN, ENV.QORE_BINARY, ENV.QORE_EXECUTABLE)) {
+            if (candidate && !isOwnExecutable(candidate)) {
+                string resolved = candidate;
+                if (resolved !~ /\//) {
+                    *string found = trim(backquote(sprintf("command -v '%s' 2>/dev/null",
+                        replace(resolved, "'", "'\\''"))));
+                    if (!found || isOwnExecutable(found)) {
+                        continue;
+                    }
+                    resolved = found;
+                } else if (!is_executable(resolved)) {
+                    continue;
+                }
+                return resolved;
+            }
+        }
+        if (!runningCompiled() && QORE_ARGV) {
+            string path = QORE_ARGV[0];
+            if (path !~ /\//) {
+                *string found = trim(backquote(sprintf("command -v '%s' 2>/dev/null", replace(path, "'", "'\\''"))));
+                if (found) {
+                    return found;
+                }
+            }
+            return path;
+        }
+        *string found = trim(backquote("command -v qore 2>/dev/null"));
+        if (found && !isOwnExecutable(found)) {
+            return found;
+        }
+        return NOTHING;
+    }
+
     subprocessLimitTest() {
         # Run a match-limit row in its own process under outer OS CPU time (5 s) and data memory limits,
-        # invoking the currently running qore binary (QORE_ARGV[0]) rather than PATH lookup
-        string mod_dir = get_script_dir() + "/../build";
-        string qore_bin = QORE_ARGV[0];
+        # using a real qore interpreter (never re-invoking a qcc-compiled test binary)
+        *string qore_bin = findQoreInterpreter();
+        if (!qore_bin) {
+            testSkip(sprintf("compiled test (%y): no qore interpreter configured (QORE_BIN/QORE_BINARY/QORE_EXECUTABLE) "
+                "or found in PATH", QORE_ARGV ? QORE_ARGV[0] : ""));
+        }
+        *string script_dir = get_script_dir();
+        string mod_path_line = script_dir && is_dir(script_dir + "/../build")
+            ? sprintf("%%prepend-module-path %s\n", script_dir + "/../build")
+            : "";
         string quoted_bin = "'" + replace(qore_bin, "'", "'\\''") + "'";
         string child_code = sprintf(
-            "%%modern\n%%prepend-module-path %s\n%%requires treesitter\n"
+            "%%modern\n%s%%requires treesitter\n"
             "TreeSitterParser p('python');\n"
             "TreeSitterQuery q('python', '((identifier) @id (#match? @id \"^(A|A)*b$\"))');\n"
             "try {\n"
@@ -388,12 +489,13 @@ class QueryLimitsTest inherits QUnit::Test {
             "    printf('%%s:%%s\\n', ex.err, ex.desc);\n"
             "    exit(ex.err == 'TREESITTER-QUERY-ERROR' && ex.desc =~ /match limit/ ? 0 : 3);\n"
             "}\n",
-            mod_dir);
-        # Enforce 5-second CPU limit (ulimit -t 5) and 512 MiB data limit (ulimit -d 524288)
+            mod_path_line);
+        # Enforce 5-second CPU limit (ulimit -t 5) and 512 MiB data limit (ulimit -d 524288),
+        # and mark the child with ChildGuardEnv so a recursive self-invocation aborts immediately.
         string cmd = sprintf(
-            "sh -c 'ulimit -t 5; ulimit -d 524288 2>/dev/null || true; exec \"$1\" /dev/stdin' _ %s 2>&1 "
+            "%s=1 sh -c 'ulimit -t 5; ulimit -d 524288 2>/dev/null || true; exec \"$1\" /dev/stdin' _ %s 2>&1 "
             "<<'__QORE_TS_CHILD__'\n%s__QORE_TS_CHILD__\n",
-            quoted_bin, child_code);
+            ChildGuardEnv, quoted_bin, child_code);
         int rc;
         string out = backquote(cmd, \rc);
         assertEq(0, rc, sprintf("child limit process exited %d: %s", rc, out));
