@@ -291,12 +291,13 @@ class QueryLimitsTest inherits QUnit::Test {
 
     compileErrorTest() {
         # Syntax errors fail when the TreeSitterQuery is created, naming pattern, PCRE2 message, and offset
-        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("(",), "offset 1.*'\\('", "unclosed '('");
-        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("(", "not-match?"), "offset 1.*'\\('",
+        # (exact erroffset can vary across PCRE2 versions, e.g. \q is offset 1 on 10.46 and offset 2 on 10.50)
+        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("(",), "offset [0-9]+.*'\\('", "unclosed '('");
+        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("(", "not-match?"), "offset [0-9]+.*'\\('",
             "unclosed '(' in #not-match?");
-        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("\\u0041",), "offset 2.*\\\\u0041",
+        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("\\u0041",), "offset [0-9]+.*\\\\u0041",
             "ECMAScript \\uHHHH rejected at compile time");
-        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("\\q",), "offset 1.*\\\\q",
+        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("\\q",), "offset [0-9]+.*\\\\q",
             "unknown letter escape \\q rejected at compile time");
 
         # Compile-time resource limits: parens_nest_limit (250) and max_pattern_length (65536)
