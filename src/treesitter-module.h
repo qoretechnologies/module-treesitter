@@ -31,9 +31,6 @@
 #include <memory>
 #include <mutex>
 
-// Module version
-#define TREESITTER_MODULE_VERSION "1.1.0"
-
 // Forward declarations
 class TreeSitterParser;
 class TreeSitterTree;
