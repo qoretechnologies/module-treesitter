@@ -49,7 +49,7 @@ QoreNamespace TreeSitterNS("TreeSitter");
 
 extern "C" DLLEXPORT void treesitter_qore_module_desc(QoreModuleInfo& mod_info) {
     mod_info.name = "treesitter";
-    mod_info.version = TREESITTER_MODULE_VERSION;
+    mod_info.version = PACKAGE_VERSION;
     mod_info.desc = "Tree-sitter parsing library bindings for Qore";
     mod_info.author = "Qore Technologies, s.r.o.";
     mod_info.url = "https://qore.org";
