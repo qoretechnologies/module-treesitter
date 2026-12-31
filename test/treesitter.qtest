@@ -21,6 +21,7 @@ class TreeSitterTest inherits QUnit::Test {
         addTestCase("Supported languages", \testSupportedLanguages());
         addTestCase("Parser included ranges", \testParserIncludedRanges());
         addTestCase("Parser with several included ranges", \testParserSeveralIncludedRanges());
+        addTestCase("Parser with a range that is not a hash", \testParserRangeType());
         addTestCase("Named argument calls", \testNamedArgumentCalls());
 
         # Basic parsing tests
@@ -237,6 +238,18 @@ class TreeSitterTest inherits QUnit::Test {
         # a missing value is taken as 0
         assertTrue(parser.setIncludedRanges(({"end_byte": 6, "end_row": 1},)), "missing values");
         assertEq(1, parser.parse(source).getRootNode().getNamedChildCount(), "first statement");
+    }
+
+    testParserRangeType() {
+        TreeSitterParser parser("python");
+        string source = "x = 1\n#####\ny = 2\n";
+        assertTrue(parser.setIncludedRanges(({"end_byte": 6, "end_row": 1},)));
+        assertEq(1, parser.parse(source).getRootNode().getNamedChildCount(), "first statement");
+
+        # the type of the parameter does not accept a number as an element
+        list<auto> ranges = ({"end_byte": 18, "end_row": 3}, 1);
+        assertThrows("RUNTIME-OVERLOAD-ERROR", sub () { parser.setIncludedRanges(ranges); });
+        assertEq(1, parser.parse(source).getRootNode().getNamedChildCount(), "ranges not changed");
     }
 
     testNamedArgumentCalls() {
