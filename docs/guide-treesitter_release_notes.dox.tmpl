@@ -14,6 +14,7 @@
     - \c TreeSitterParser::parse(), \c TreeSitterParser::parseIncremental(), and \c TreeSitterQuery::constructor()
       convert non-UTF-8 strings to UTF-8 before parsing or compiling; node byte offsets in the resulting tree are
       those of the UTF-8 text.
+    - \c TreeSitterParser::setIncludedRanges() raises \c TREESITTER-PARSER-ERROR for a list element that is not a hash.
     - <b>What changes for a query (ECMAScript \c std::regex to PCRE2):</b>
       - <b>Invalid patterns fail at query creation:</b> a \c \#match? or \c \#not-match? pattern that cannot be
         compiled now raises \c TREESITTER-QUERY-ERROR (including the pattern, PCRE2 message, and offset) in the

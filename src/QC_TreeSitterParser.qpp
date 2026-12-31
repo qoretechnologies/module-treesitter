@@ -403,7 +403,8 @@ static list<int> TreeSitterParser::getSubtypes(string language, int supertype) [
 
     @return True on success
 
-    @throw TREESITTER-PARSER-ERROR if the parser is not valid
+    @throw TREESITTER-PARSER-ERROR if the parser is not valid or if an element of \a ranges is not a hash; the ranges
+    of the parser are not changed in this case
 
     @par Example: Parse embedded JavaScript in HTML
     @code{.py}
@@ -433,7 +434,13 @@ bool TreeSitterParser::setIncludedRanges(list<hash<auto>> ranges) [flags=NAMED_A
     ConstListIterator it(ranges);
     size_t i = 0;
     while (it.next()) {
-        const QoreHashNode* h = it.getValue().get<QoreHashNode>();
+        QoreValue v = it.getValue();
+        if (v.getType() != NT_HASH) {
+            xsink->raiseException("TREESITTER-PARSER-ERROR", "element " QLLD " of the list of ranges is type '%s'; "
+                "expecting 'hash'", static_cast<int64>(i), v.getTypeName());
+            return false;
+        }
+        const QoreHashNode* h = v.get<QoreHashNode>();
         TSRange& r = ts_ranges[i];
         r.start_byte = (uint32_t)h->getKeyValue("start_byte").getAsBigInt();
         r.end_byte = (uint32_t)h->getKeyValue("end_byte").getAsBigInt();
