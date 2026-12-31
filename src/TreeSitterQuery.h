@@ -25,38 +25,10 @@
 
 #include "treesitter-module.h"
 #include "TreeSitterNode.h"
-#include "QoreCheckedRegex.h"
 
 #include <string>
 #include <vector>
 #include <unordered_map>
-
-//! The checks of the searches for the patterns of a query; see QoreCheckedRegex
-/** A failed check raises an exception in the current sink and throws Abort
-*/
-class TreeSitterRegexCheck {
-public:
-    //! Ends a search or a compilation after a check raised a Qore exception
-    struct Abort {
-    };
-
-    //! Sets the exception sink of the current thread for the checks, as long as it exists
-    class Helper {
-    public:
-        DLLLOCAL explicit Helper(ExceptionSink* xsink);
-        DLLLOCAL ~Helper();
-        Helper(const Helper&) = delete;
-        Helper& operator=(const Helper&) = delete;
-
-    private:
-        ExceptionSink* old;
-    };
-
-    DLLLOCAL static void compile(const char* pattern, size_t len);
-    DLLLOCAL static QoreRegexSearchState& state();
-    DLLLOCAL static void stack(size_t bytes);
-    DLLLOCAL static void cancel();
-};
 
 //! Wraps a tree-sitter query for pattern matching
 /** One query can be executed by several threads at the same time: each execution has a cursor of its own, and only
@@ -66,10 +38,11 @@ class TreeSitterQuery : public AbstractPrivateData {
 public:
     //! Create a query for the given language
     /** @param language the language name
-        @param query_source the S-expression query pattern
+        @param query_source the UTF-8 S-expression query pattern
+        @param query_len the byte length of \a query_source
         @param xsink exception sink for error reporting
     */
-    DLLLOCAL TreeSitterQuery(const char* language, const char* query_source, ExceptionSink* xsink);
+    DLLLOCAL TreeSitterQuery(const char* language, const char* query_source, size_t query_len, ExceptionSink* xsink);
 
     //! Destructor
     DLLLOCAL virtual ~TreeSitterQuery();
@@ -156,6 +129,27 @@ public:
     DLLLOCAL static QoreHashNode* resolveLocals(const char* language, TreeSitterNode* node,
                                                  ExceptionSink* xsink);
 
+    //! Maximum length in bytes of a single #match? or #not-match? regular expression pattern
+    static constexpr size_t RegexMaxPatternLength = 65536;
+
+    //! Maximum parentheses nesting depth in a #match? or #not-match? pattern
+    static constexpr uint32_t RegexParensNestLimit = 250;
+
+    //! Maximum PCRE2 match operations per #match? or #not-match? evaluation
+    static constexpr uint32_t RegexMatchLimit = 10000000;
+
+    //! Maximum PCRE2 backtracking depth per #match? or #not-match? evaluation
+    /** Set high enough that \c RegexHeapLimit (20,000 KiB) governs deep recursion while linear repeated-group
+        patterns on long tokens succeed.
+    */
+    static constexpr uint32_t RegexDepthLimit = 10000000;
+
+    //! Maximum PCRE2 heap memory in KiB per #match? or #not-match? evaluation
+    static constexpr uint32_t RegexHeapLimit = 20000;
+
+    //! Number of PCRE2 auto-callouts between qore_check_cancel() checks during matching
+    static constexpr unsigned RegexCancelCheckInterval = 100;
+
     //! Get the language pointer
     DLLLOCAL const TSLanguage* getLanguage() const { return language; }
 
@@ -176,21 +170,21 @@ private:
     bool has_max_start_depth = false;
     uint32_t max_start_depth = UINT32_MAX;
 
-    //! A compiled pattern
-    typedef QoreCheckedRegex<TreeSitterRegexCheck> Regex;
+    //! Opaque RAII holder for a compiled PCRE2 pattern
+    struct CompiledRegex;
 
-    // Compiled regex cache for #match? predicates, with nullptr for patterns that are not valid; the lock is for the
-    // cache and not for the searches
-    mutable std::unordered_map<std::string, std::shared_ptr<const Regex>> regex_cache;
-    mutable std::mutex regex_cache_mutex;
+    // Precompiled PCRE2 patterns for #match? and #not-match? predicates, keyed by TSQuery string ID;
+    // populated once during construction and read-only during query execution
+    std::unordered_map<uint32_t, std::shared_ptr<const CompiledRegex>> regex_cache;
 
-    //! Returns the compiled pattern, or nullptr if it is not valid or, with an exception raised, if it was refused
-    DLLLOCAL std::shared_ptr<const Regex> getRegex(const std::string& pattern, ExceptionSink* xsink) const;
+    //! Compiles every #match? and #not-match? predicate pattern in the query; raises TREESITTER-QUERY-ERROR on failure
+    DLLLOCAL bool compilePredicateRegexes(ExceptionSink* xsink);
 
-    //! Returns true if the pattern of a predicate matches a part of the text
-    /** returns false for a pattern that is not valid, and with an exception raised if the search was stopped
+    //! Returns true if the precompiled pattern for \a string_id matches a part of \a text
+    /** Raises an exception if the search exceeds a PCRE2 limit, encounters an engine/encoding error, or is stopped by
+        a sandbox timeout or thread cancellation.
     */
-    DLLLOCAL bool matches(const std::string& pattern, const std::string& text, ExceptionSink* xsink) const;
+    DLLLOCAL bool matches(uint32_t string_id, const std::string& text, ExceptionSink* xsink) const;
 
     //! Apply stored cursor settings to a query cursor
     DLLLOCAL void applyCursorSettings(TSQueryCursor* cursor) const;

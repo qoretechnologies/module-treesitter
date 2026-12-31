@@ -22,14 +22,168 @@
 
 #include "TreeSitterQuery.h"
 
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
+
 #include <cassert>
-#include <stdexcept>
+#include <cstdio>
 
 namespace {
-// the exception sink of the predicate in evaluation in this thread
-thread_local ExceptionSink* regex_xsink = nullptr;
-// the state of the search in progress in this thread
-thread_local QoreRegexSearchState regex_state;
+// Compile flags for #match? and #not-match? predicates:
+// - PCRE2_UTF: match UTF-8 code points (matching tree-sitter node text and Qore's own regexes)
+// - PCRE2_MATCH_INVALID_UTF: tolerate invalid UTF-8 bytes in subjects (never matching across them) so one bad byte in
+//   a comment or literal does not abort queries for an entire file
+// - PCRE2_NEVER_BACKSLASH_C: forbid \C single-byte escapes that can split UTF-8 sequences
+// - PCRE2_DOLLAR_ENDONLY: '$' matches only at the very end of the subject, not before a trailing '\n'
+// - PCRE2_ALLOW_EMPTY_CLASS: preserve ECMAScript '[]' (never matches) and '[^]' (any character incl. '\n')
+// - PCRE2_MATCH_UNSET_BACKREF: preserve ECMAScript backreference to an unmatched group matching empty string
+// - PCRE2_AUTO_CALLOUT: invoke pcre2_cancel_callout periodically during matching for timeout/cancellation checks
+constexpr uint32_t RegexCompileOptions = PCRE2_UTF | PCRE2_MATCH_INVALID_UTF | PCRE2_NEVER_BACKSLASH_C
+    | PCRE2_DOLLAR_ENDONLY | PCRE2_ALLOW_EMPTY_CLASS | PCRE2_MATCH_UNSET_BACKREF | PCRE2_AUTO_CALLOUT;
+
+struct TSQueryDeleter {
+    void operator()(TSQuery* q) const {
+        if (q) {
+            ts_query_delete(q);
+        }
+    }
+};
+typedef std::unique_ptr<TSQuery, TSQueryDeleter> TSQueryPtr;
+
+// Formats a pattern snippet for error messages: truncates at a UTF-8 character boundary (at most max_chars code points),
+// escapes ASCII control characters and embedded NUL bytes, and hex-escapes any invalid UTF-8 bytes so the exception
+// description is always valid, single-line UTF-8.
+std::string format_pattern_snippet(const char* pat, size_t pat_len, size_t max_chars = 128) {
+    std::string out;
+    out.reserve(pat_len < max_chars ? pat_len : max_chars + 16);
+    size_t i = 0;
+    size_t chars = 0;
+    auto append_hex = [&out](unsigned char c) {
+        char buf[5];
+        std::snprintf(buf, sizeof(buf), "\\x%02x", static_cast<unsigned>(c));
+        out.append(buf, 4);
+    };
+    while (i < pat_len && chars < max_chars) {
+        unsigned char c = static_cast<unsigned char>(pat[i]);
+        if (c < 0x80) {
+            if (c == '\n') {
+                out.append("\\n");
+            } else if (c == '\r') {
+                out.append("\\r");
+            } else if (c == '\t') {
+                out.append("\\t");
+            } else if (c < 0x20 || c == 0x7f) {
+                append_hex(c);
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            ++i;
+            ++chars;
+            continue;
+        }
+        size_t seq_len = 0;
+        if ((c & 0xe0) == 0xc0 && c >= 0xc2) {
+            seq_len = 2;
+        } else if ((c & 0xf0) == 0xe0) {
+            seq_len = 3;
+        } else if ((c & 0xf8) == 0xf0 && c <= 0xf4) {
+            seq_len = 4;
+        }
+        bool valid = seq_len > 0 && i + seq_len <= pat_len;
+        if (valid) {
+            unsigned char c1 = static_cast<unsigned char>(pat[i + 1]);
+            if ((c1 & 0xc0) != 0x80) {
+                valid = false;
+            } else if (seq_len == 3) {
+                unsigned char c2 = static_cast<unsigned char>(pat[i + 2]);
+                if ((c2 & 0xc0) != 0x80
+                    || (c == 0xe0 && c1 < 0xa0)
+                    || (c == 0xed && c1 >= 0xa0)) {
+                    valid = false;
+                }
+            } else if (seq_len == 4) {
+                unsigned char c2 = static_cast<unsigned char>(pat[i + 2]);
+                unsigned char c3 = static_cast<unsigned char>(pat[i + 3]);
+                if ((c2 & 0xc0) != 0x80 || (c3 & 0xc0) != 0x80
+                    || (c == 0xf0 && c1 < 0x90)
+                    || (c == 0xf4 && c1 >= 0x90)) {
+                    valid = false;
+                }
+            }
+        }
+        if (valid) {
+            out.append(pat + i, seq_len);
+            i += seq_len;
+        } else {
+            append_hex(c);
+            ++i;
+        }
+        ++chars;
+    }
+    if (i < pat_len) {
+        out.append("...");
+    }
+    return out;
+}
+
+struct Pcre2CodeDeleter {
+    void operator()(pcre2_code* p) const {
+        if (p) {
+            pcre2_code_free(p);
+        }
+    }
+};
+typedef std::unique_ptr<pcre2_code, Pcre2CodeDeleter> Pcre2CodePtr;
+
+struct Pcre2CompileContextDeleter {
+    void operator()(pcre2_compile_context* p) const {
+        if (p) {
+            pcre2_compile_context_free(p);
+        }
+    }
+};
+typedef std::unique_ptr<pcre2_compile_context, Pcre2CompileContextDeleter> Pcre2CompileContextPtr;
+
+struct Pcre2MatchContextDeleter {
+    void operator()(pcre2_match_context* p) const {
+        if (p) {
+            pcre2_match_context_free(p);
+        }
+    }
+};
+typedef std::unique_ptr<pcre2_match_context, Pcre2MatchContextDeleter> Pcre2MatchContextPtr;
+
+struct Pcre2MatchDataDeleter {
+    void operator()(pcre2_match_data* p) const {
+        if (p) {
+            pcre2_match_data_free(p);
+        }
+    }
+};
+typedef std::unique_ptr<pcre2_match_data, Pcre2MatchDataDeleter> Pcre2MatchDataPtr;
+
+struct RegexCalloutState {
+    ExceptionSink* xsink;
+    unsigned count;
+};
+
+int pcre2_cancel_callout(pcre2_callout_block* /*block*/, void* data) {
+    auto* state = static_cast<RegexCalloutState*>(data);
+    if (!(state->count++ % TreeSitterQuery::RegexCancelCheckInterval)
+        && qore_check_cancel(state->xsink, "matching a tree-sitter query pattern")) {
+        return PCRE2_ERROR_CALLOUT;
+    }
+    return 0;
+}
+
+std::string pcre2_error_message(int errcode) {
+    PCRE2_UCHAR buf[256];
+    int rc = pcre2_get_error_message(errcode, buf, sizeof(buf));
+    if (rc < 0) {
+        return "unknown PCRE2 error";
+    }
+    return std::string(reinterpret_cast<const char*>(buf));
+}
 
 // deletes a query cursor when it goes out of scope
 struct CursorDeleter {
@@ -45,43 +199,15 @@ bool check_loop(unsigned& count, ExceptionSink* xsink) {
 }
 }
 
-TreeSitterRegexCheck::Helper::Helper(ExceptionSink* xsink) : old(regex_xsink) {
-    regex_xsink = xsink;
-}
-
-TreeSitterRegexCheck::Helper::~Helper() {
-    regex_xsink = old;
-}
-
-void TreeSitterRegexCheck::compile(const char* pattern, size_t len) {
-    assert(regex_xsink);
-    if (qore_check_cancel(regex_xsink, "compiling a tree-sitter query pattern")
-        || qore_regex_check_stack(qore_regex_compile_stack(pattern, len), regex_xsink)) {
-        throw Abort();
+struct TreeSitterQuery::CompiledRegex {
+    Pcre2CodePtr code;
+    explicit CompiledRegex(Pcre2CodePtr c) : code(std::move(c)) {
     }
-}
+};
 
-QoreRegexSearchState& TreeSitterRegexCheck::state() {
-    return regex_state;
-}
-
-// the stack is that of the thread, so it is checked also when no sandbox governs the call
-void TreeSitterRegexCheck::stack(size_t bytes) {
-    assert(regex_xsink);
-    if (qore_regex_check_stack(bytes, regex_xsink)) {
-        throw Abort();
-    }
-}
-
-void TreeSitterRegexCheck::cancel() {
-    assert(regex_xsink);
-    if (qore_check_cancel(regex_xsink, "matching a tree-sitter query pattern")) {
-        throw Abort();
-    }
-}
-
-TreeSitterQuery::TreeSitterQuery(const char* lang_name, const char* query_source, ExceptionSink* xsink)
-    : query(nullptr), language(nullptr), source(query_source) {
+TreeSitterQuery::TreeSitterQuery(const char* lang_name, const char* query_source, size_t query_len,
+                                 ExceptionSink* xsink)
+    : query(nullptr), language(nullptr), source(query_source, query_len) {
 
     language = TreeSitterLanguages::getLanguage(lang_name);
     if (!language) {
@@ -93,9 +219,9 @@ TreeSitterQuery::TreeSitterQuery(const char* lang_name, const char* query_source
     uint32_t error_offset;
     TSQueryError error_type;
 
-    query = ts_query_new(language, query_source, strlen(query_source), &error_offset, &error_type);
+    TSQueryPtr qguard(ts_query_new(language, query_source, query_len, &error_offset, &error_type));
 
-    if (!query) {
+    if (!qguard) {
         const char* error_msg;
         switch (error_type) {
             case TSQueryErrorSyntax:
@@ -122,7 +248,15 @@ TreeSitterQuery::TreeSitterQuery(const char* lang_name, const char* query_source
         }
         raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR",
             "Query error at offset %u: %s", error_offset, error_msg);
+        return;
     }
+
+    query = qguard.get();
+    if (!compilePredicateRegexes(xsink)) {
+        query = nullptr;
+        return;
+    }
+    qguard.release();
 }
 
 TreeSitterQuery::~TreeSitterQuery() {
@@ -140,53 +274,154 @@ std::string TreeSitterQuery::getNodeText(TSNode node, const std::string& src) {
     return src.substr(start, end - start);
 }
 
-std::shared_ptr<const TreeSitterQuery::Regex> TreeSitterQuery::getRegex(const std::string& pattern,
-        ExceptionSink* xsink) const {
-    {
-        std::lock_guard<std::mutex> lock(regex_cache_mutex);
-        auto i = regex_cache.find(pattern);
-        if (i != regex_cache.end()) {
-            return i->second;
+bool TreeSitterQuery::compilePredicateRegexes(ExceptionSink* xsink) {
+    assert(query);
+    uint32_t pattern_count = ts_query_pattern_count(query);
+    Pcre2CompileContextPtr cc;
+
+    for (uint32_t p = 0; p < pattern_count; ++p) {
+        uint32_t step_count = 0;
+        const TSQueryPredicateStep* steps = ts_query_predicates_for_pattern(query, p, &step_count);
+        uint32_t i = 0;
+        while (i < step_count) {
+            if (steps[i].type != TSQueryPredicateStepTypeString) {
+                while (i < step_count && steps[i].type != TSQueryPredicateStepTypeDone) {
+                    ++i;
+                }
+                if (i < step_count) {
+                    ++i;
+                }
+                continue;
+            }
+            uint32_t name_len = 0;
+            const char* pred_name = ts_query_string_value_for_id(query, steps[i].value_id, &name_len);
+            std::string predicate(pred_name, name_len);
+            ++i;
+
+            struct PredicateArg {
+                enum { CAPTURE, STRING } type;
+                uint32_t value_id;
+            };
+            std::vector<PredicateArg> args;
+            while (i < step_count && steps[i].type != TSQueryPredicateStepTypeDone) {
+                PredicateArg arg;
+                arg.type = (steps[i].type == TSQueryPredicateStepTypeCapture)
+                    ? PredicateArg::CAPTURE : PredicateArg::STRING;
+                arg.value_id = steps[i].value_id;
+                args.push_back(arg);
+                ++i;
+            }
+            if (i < step_count) {
+                ++i;  // skip Done
+            }
+
+            if ((predicate != "match?" && predicate != "not-match?")
+                || args.size() < 2
+                || args[0].type != PredicateArg::CAPTURE
+                || args[1].type != PredicateArg::STRING) {
+                continue;
+            }
+
+            uint32_t str_id = args[1].value_id;
+            if (regex_cache.find(str_id) != regex_cache.end()) {
+                continue;
+            }
+
+            if (qore_check_cancel(xsink, "compiling a tree-sitter query pattern")) {
+                return false;
+            }
+
+            if (!cc) {
+                cc.reset(pcre2_compile_context_create(nullptr));
+                if (!cc) {
+                    raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR",
+                        "Failed to allocate PCRE2 compile context for #%s predicate", predicate.c_str());
+                    return false;
+                }
+                pcre2_set_parens_nest_limit(cc.get(), RegexParensNestLimit);
+                pcre2_set_max_pattern_length(cc.get(), RegexMaxPatternLength);
+            }
+
+            uint32_t pat_len = 0;
+            const char* pat = ts_query_string_value_for_id(query, str_id, &pat_len);
+            int errcode = 0;
+            PCRE2_SIZE erroffset = 0;
+            Pcre2CodePtr code(pcre2_compile(reinterpret_cast<PCRE2_SPTR8>(pat), pat_len, RegexCompileOptions,
+                &errcode, &erroffset, cc.get()));
+            if (!code) {
+                std::string snippet = format_pattern_snippet(pat, pat_len);
+                std::string msg = pcre2_error_message(errcode);
+                raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR",
+                    "Invalid regular expression in #%s predicate at offset %zu ('%s'): %s",
+                    predicate.c_str(), static_cast<size_t>(erroffset), snippet.c_str(), msg.c_str());
+                return false;
+            }
+
+            regex_cache.emplace(str_id, std::make_shared<const CompiledRegex>(std::move(code)));
         }
     }
-    // compiled without the lock: this can take long, and other threads can use the query meanwhile
-    std::shared_ptr<const Regex> regex;
-    try {
-        regex = std::make_shared<const Regex>(pattern.data(), pattern.size());
-    } catch (const TreeSitterRegexCheck::Abort&) {
-        assert(*xsink);
-        return nullptr;
-    } catch (const std::regex_error&) {
-        // an invalid pattern matches nothing
-    } catch (const std::invalid_argument& e) {
-        raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR", "cannot search for the pattern of a predicate: %s",
-            e.what());
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(regex_cache_mutex);
-    return regex_cache.emplace(pattern, regex).first->second;
+    return true;
 }
 
-bool TreeSitterQuery::matches(const std::string& pattern, const std::string& text, ExceptionSink* xsink) const {
-    TreeSitterRegexCheck::Helper helper(xsink);
-    std::shared_ptr<const Regex> regex = getRegex(pattern, xsink);
-    if (!regex) {
+bool TreeSitterQuery::matches(uint32_t string_id, const std::string& text, ExceptionSink* xsink) const {
+    auto it = regex_cache.find(string_id);
+    if (it == regex_cache.end() || !it->second || !it->second->code) {
         return false;
     }
-    try {
-        return regex->search(text.data(), text.size());
-    } catch (const TreeSitterRegexCheck::Abort&) {
+    const pcre2_code* code = it->second->code.get();
+
+    Pcre2MatchContextPtr mc(pcre2_match_context_create(nullptr));
+    Pcre2MatchDataPtr md(pcre2_match_data_create_from_pattern(code, nullptr));
+    if (!mc || !md) {
+        raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR",
+            "Failed to allocate PCRE2 match state for query predicate");
+        return false;
+    }
+
+    pcre2_set_match_limit(mc.get(), RegexMatchLimit);
+    pcre2_set_depth_limit(mc.get(), RegexDepthLimit);
+    pcre2_set_heap_limit(mc.get(), RegexHeapLimit);
+    RegexCalloutState state{xsink, 0};
+    pcre2_set_callout(mc.get(), pcre2_cancel_callout, &state);
+
+    // Run in PCRE2's interpreter (PCRE2_NO_JIT) so match_limit, depth_limit, heap_limit, and auto-callout
+    // cancellation checks behave identically across Linux, macOS, and Valgrind without C stack recursion.
+    int rc = pcre2_match(code, reinterpret_cast<PCRE2_SPTR8>(text.data()), text.size(), 0,
+        PCRE2_NO_JIT, md.get(), mc.get());
+    if (rc >= 0) {
+        return true;
+    }
+    if (rc == PCRE2_ERROR_NOMATCH) {
+        return false;
+    }
+    if (rc == PCRE2_ERROR_CALLOUT) {
         assert(*xsink);
         return false;
-    } catch (const std::regex_error&) {
-        // The libstdc++ build of std::regex stops a search that runs too long at our own stack check
-        // (TreeSitterRegexCheck::Abort, above), but libc++ instead ends such a search by throwing
-        // std::regex_error (error_complexity or error_stack).  Treat a search that the library gives up on
-        // as an error, not as a non-match, so a predicate's pattern can never silently match nothing.
-        raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR",
-            "the search for a predicate's pattern was given up as too long");
-        return false;
     }
+    std::string msg = pcre2_error_message(rc);
+    switch (rc) {
+        case PCRE2_ERROR_MATCHLIMIT:
+            raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR",
+                "the search for a predicate's pattern exceeded the match limit (at most %u): %s",
+                RegexMatchLimit, msg.c_str());
+            break;
+        case PCRE2_ERROR_DEPTHLIMIT:
+            raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR",
+                "the search for a predicate's pattern exceeded the backtracking depth limit (at most %u): %s",
+                RegexDepthLimit, msg.c_str());
+            break;
+        case PCRE2_ERROR_HEAPLIMIT:
+            raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR",
+                "the search for a predicate's pattern exceeded the heap limit (at most %u KiB): %s",
+                RegexHeapLimit, msg.c_str());
+            break;
+        default:
+            raiseTreeSitterException(xsink, "TREESITTER-QUERY-ERROR",
+                "the search for a predicate's pattern failed (PCRE2 error %d): %s",
+                rc, msg.c_str());
+            break;
+    }
+    return false;
 }
 
 void TreeSitterQuery::applyCursorSettings(TSQueryCursor* cursor) const {
@@ -302,8 +537,7 @@ bool TreeSitterQuery::evaluatePredicates(uint32_t pattern_index, const TSQueryMa
                 continue;
             }
             std::string text = getCaptureText(args[0].value_id);
-            std::string pattern = getStringValue(args[1].value_id);
-            bool matched = matches(pattern, text, xsink);
+            bool matched = matches(args[1].value_id, text, xsink);
             if (*xsink) {
                 return false;
             }
@@ -491,7 +725,7 @@ QoreHashNode* TreeSitterQuery::resolveLocals(const char* lang_name, TreeSitterNo
         return nullptr;
     }
 
-    TreeSitterQuery locals_query(lang_name, locals_src->c_str(), xsink);
+    TreeSitterQuery locals_query(lang_name, locals_src->c_str(), locals_src->size(), xsink);
     locals_src->deref();
     if (*xsink || !locals_query.isValid()) {
         return nullptr;

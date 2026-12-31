@@ -62,10 +62,15 @@ TreeSitterTree* TreeSitterParser::parse(const QoreStringNode* source, ExceptionS
         return nullptr;
     }
 
+    TempEncodingHelper utf8_src(source, QCS_UTF8, xsink);
+    if (*xsink) {
+        return nullptr;
+    }
+
     std::lock_guard<std::mutex> lock(mutex);
 
-    const char* src = source->c_str();
-    size_t len = source->size();
+    const char* src = utf8_src->c_str();
+    size_t len = utf8_src->size();
 
     TSTree* tree = ts_parser_parse_string(parser, nullptr, src, len);
     if (!tree) {
@@ -86,10 +91,15 @@ TreeSitterTree* TreeSitterParser::parseIncremental(const QoreStringNode* source,
         return nullptr;
     }
 
+    TempEncodingHelper utf8_src(source, QCS_UTF8, xsink);
+    if (*xsink) {
+        return nullptr;
+    }
+
     std::lock_guard<std::mutex> lock(mutex);
 
-    const char* src = source->c_str();
-    size_t len = source->size();
+    const char* src = utf8_src->c_str();
+    size_t len = utf8_src->size();
 
     TSTree* old_ts_tree = old_tree ? old_tree->getTree() : nullptr;
     TSTree* tree = ts_parser_parse_string(parser, old_ts_tree, src, len);

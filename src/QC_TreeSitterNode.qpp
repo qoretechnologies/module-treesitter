@@ -307,7 +307,7 @@ bool TreeSitterNode::isError() [flags=CONSTANT] {
 TreeSitterParser parser("python");
 TreeSitterTree tree = parser.parse("x = 1");
 tree.edit(4, 5, 5, 0, 4, 0, 5, 0, 5);
-assertTrue(tree.getRootNode().hasChanges());
+printf("Tree changed: %y\n", tree.getRootNode().hasChanges());  # True
     @endcode
 */
 bool TreeSitterNode::hasChanges() [flags=CONSTANT] {
