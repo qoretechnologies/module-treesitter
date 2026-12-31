@@ -38,7 +38,7 @@ Provides: bundled(tree-sitter-markdown) = 0.5.3
 BuildRequires: cmake >= 3.21
 BuildRequires: make
 BuildRequires: gcc-c++
-BuildRequires: pkgconfig(libpcre2-8) >= 10.34
+BuildRequires: pkgconfig(libpcre2-8) >= 10.36
 BuildRequires: pkgconfig(tree-sitter) >= 0.26.5
 BuildRequires: qore-devel >= 3.0.0~
 BuildRequires: qore-rpm-macros >= 3.0.0~

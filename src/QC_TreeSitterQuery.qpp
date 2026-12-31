@@ -135,7 +135,8 @@ TreeSitterQuery::copy() {
     @note The regular expressions of \c \#match? and \c \#not-match? are PCRE2 regular expressions compiled in UTF-8
     mode (\c PCRE2_UTF | \c PCRE2_MATCH_INVALID_UTF | \c PCRE2_NEVER_BACKSLASH_C | \c PCRE2_DOLLAR_ENDONLY |
     \c PCRE2_ALLOW_EMPTY_CLASS | \c PCRE2_MATCH_UNSET_BACKREF) with ASCII \c \\d, \c \\w, and \c \\s. Invalid UTF-8
-    bytes in a node's text are skipped (never matched across) rather than aborting the query. Searches run identically
+    bytes in a node's text are skipped (never matched across) rather than aborting the query; before PCRE2 10.45,
+    \c \\z and \c \\Z can also match before an invalid byte, so \c $ is the safe end-of-subject anchor. Searches run identically
     on Linux and macOS with explicit limits (match limit 10,000,000; heap limit 20,000 KiB; backtracking depth limit
     10,000,000 so the heap limit governs deep recursion while linear repeated-group patterns on long tokens succeed;
     compile-time pattern length limit 65,536 bytes and parentheses nesting depth limit 250; embedded
@@ -185,7 +186,8 @@ list<hash<auto>> TreeSitterQuery::execute(TreeSitterNode[TreeSitterNode] node) {
     @note The regular expressions of \c \#match? and \c \#not-match? are PCRE2 regular expressions compiled in UTF-8
     mode (\c PCRE2_UTF | \c PCRE2_MATCH_INVALID_UTF | \c PCRE2_NEVER_BACKSLASH_C | \c PCRE2_DOLLAR_ENDONLY |
     \c PCRE2_ALLOW_EMPTY_CLASS | \c PCRE2_MATCH_UNSET_BACKREF) with ASCII \c \\d, \c \\w, and \c \\s. Invalid UTF-8
-    bytes in a node's text are skipped (never matched across) rather than aborting the query. Searches run identically
+    bytes in a node's text are skipped (never matched across) rather than aborting the query; before PCRE2 10.45,
+    \c \\z and \c \\Z can also match before an invalid byte, so \c $ is the safe end-of-subject anchor. Searches run identically
     on Linux and macOS with explicit limits (match limit 10,000,000; heap limit 20,000 KiB; backtracking depth limit
     10,000,000 so the heap limit governs deep recursion while linear repeated-group patterns on long tokens succeed;
     compile-time pattern length limit 65,536 bytes and parentheses nesting depth limit 250; embedded

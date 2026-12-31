@@ -20,7 +20,8 @@
         \c TreeSitterQuery constructor instead of silently matching nothing at evaluation time.
       - <b>UTF-8 matching:</b> patterns compile with \c PCRE2_UTF, \c PCRE2_MATCH_INVALID_UTF, and
         \c PCRE2_NEVER_BACKSLASH_C (ASCII \c \\d, \c \\w, \c \\s). \c \\C is rejected at compile time; invalid UTF-8
-        bytes in node text are skipped (never matched across) instead of aborting the query for the whole file.
+        bytes in node text are skipped (never matched across) instead of aborting the query for the whole file (before
+        PCRE2 10.45, \c \\z and \c \\Z can also match before an invalid byte; \c $ is the safe form).
       - <b>Escapes and character classes:</b> ECMAScript \c \\uHHHH is invalid in PCRE2 (use \c \\x{HHHH}); unknown
         ASCII letter escapes (such as \c \\q) fail to compile instead of matching literally; \c \\v previously matched
         only a single vertical tab (U+000B) and is now a vertical-whitespace class matching \c \\n, \c \\r, \c \\v,
