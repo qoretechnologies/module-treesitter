@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-treesitter-module
-Version: 1.0.2
+Version: 1.1.0
 Release: 1%{?dist}
 Summary: Incremental syntax parsing and queries for Qore
 License: LGPL-2.1-or-later AND LGPL-2.1-only AND MIT
@@ -38,6 +38,7 @@ Provides: bundled(tree-sitter-markdown) = 0.5.3
 BuildRequires: cmake >= 3.21
 BuildRequires: make
 BuildRequires: gcc-c++
+BuildRequires: pkgconfig(libpcre2-8)
 BuildRequires: pkgconfig(tree-sitter) >= 0.26.5
 BuildRequires: qore-devel >= 3.0.0~
 BuildRequires: qore-rpm-macros >= 3.0.0~
@@ -165,6 +166,9 @@ QORE_TREESITTER_QUERY_DIR=$PWD/build/queries /usr/bin/qore -b --enable-debug \
 %endif
 
 %changelog
+* Thu Dec 31 2026 David Nichols <david@qore.org> - 1.1.0-1
+- Evaluate query regex predicates with PCRE2 and uniform limits across platforms.
+
 * Tue Dec 29 2026 David Nichols <david@qore.org> - 1.0.2-1
 - Patterns stop at the stack limit also in builds made with clang.
 

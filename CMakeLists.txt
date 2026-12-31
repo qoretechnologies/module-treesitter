@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(qore-treesitter-module VERSION 1.0.2)
+project(qore-treesitter-module VERSION 1.1.0)
 
 set(VERSION_MAJOR 1)
-set(VERSION_MINOR 0)
-set(VERSION_PATCH 2)
+set(VERSION_MINOR 1)
+set(VERSION_PATCH 0)
 
 set(PROJECT_VERSION "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")
 
@@ -29,6 +29,8 @@ if (UNIX AND NOT APPLE)
 endif()
 
 find_package(Qore 2.0 REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
 
 # Check for C++11.
 include(CheckCXXCompilerFlag)
@@ -48,12 +50,9 @@ include(FetchContent)
 option(QORE_USE_SYSTEM_TREE_SITTER "Use a compatible installed tree-sitter runtime" ON)
 set(QORE_TREE_SITTER_TARGET "")
 if(QORE_USE_SYSTEM_TREE_SITTER)
-    find_package(PkgConfig QUIET)
-    if(PkgConfig_FOUND)
-        pkg_check_modules(QORE_TREE_SITTER QUIET IMPORTED_TARGET "tree-sitter>=0.26.5")
-        if(QORE_TREE_SITTER_FOUND)
-            set(QORE_TREE_SITTER_TARGET PkgConfig::QORE_TREE_SITTER)
-        endif()
+    pkg_check_modules(QORE_TREE_SITTER QUIET IMPORTED_TARGET "tree-sitter>=0.26.5")
+    if(QORE_TREE_SITTER_FOUND)
+        set(QORE_TREE_SITTER_TARGET PkgConfig::QORE_TREE_SITTER)
     endif()
 endif()
 if(NOT QORE_TREE_SITTER_TARGET)
@@ -309,7 +308,7 @@ target_include_directories(${module_name} PRIVATE
 add_custom_target(QORE_INC_FILES DEPENDS ${QORE_INC_SRC})
 add_dependencies(${module_name} QORE_INC_FILES)
 
-target_link_libraries(${module_name} tree-sitter-grammars ${QORE_LIBRARY})
+target_link_libraries(${module_name} tree-sitter-grammars PkgConfig::PCRE2 ${QORE_LIBRARY})
 
 set(MODULE_DOX_INPUT ${CMAKE_CURRENT_BINARY_DIR}/mainpage.dox ${QPP_DOX})
 

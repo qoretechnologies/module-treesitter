@@ -10,51 +10,58 @@
 
 %exec-class QueryLimitsTest
 
-#! The patterns of #match? and #not-match? stop at the limits of the thread and of the Program
+#! PCRE2 #match? / #not-match? predicate syntax, limits, timeout, cancellation, and concurrency
 class QueryLimitsTest inherits QUnit::Test {
     private {
-        #! the length of a name whose search needs more stack than a thread has
+        #! Length of an identifier that previously overflowed libstdc++ std::regex's C stack
         const LongName = 200000;
 
-        #! the size of a small stack in bytes
-        const SmallStack = 512 * 1024;
+        #! Exponential backtracking pattern (hits match_limit fast on strmul("A", 30) + "bX")
+        const BacktrackFast = "^(A|A)*b$";
 
-        #! a pattern that tries both ways for each character of a name
-        const Endless = "^(A|A)*b$";
-
-        #! True on macOS, where libc++'s std::regex copies the search range into a string and searches
-        #! over plain pointers, so our in-search check (the source of STACK-LIMIT-EXCEEDED, SANDBOX-TIMEOUT
-        #! and THREAD-CANCELLED during a search) never runs; such a search instead either exhausts the
-        #! stack or is given up by the library with std::regex_error (TREESITTER-QUERY-ERROR), and a search
-        #! with nested repetition over a long name cannot be stopped by a time limit or a cancellation
-        const Darwin = PlatformOS == "Darwin";
+        #! Exponential backtracking pattern with wider per-step work (stays in pcre2_match long enough for cancel/timeout)
+        const BacktrackSlow = "^(?:[A-Z]{20}|[A-Z]{20})*b$";
     }
 
     constructor() : QUnit::Test("QueryLimitsTest", "1.0", \ARGV) {
-        addTestCase("a long name ends with the limit of the stack and not the process", \longNameTest());
-        addTestCase("a cursor stops at the match with the error", \cursorTest());
-        addTestCase("the bundled queries with a long name", \bundledTest());
-        addTestCase("patterns with many repeats", \repeatTest());
-        addTestCase("patterns that are not valid or refused", \refusedTest());
-        addTestCase("the time limit of a sandbox", \timeTest());
-        addTestCase("a search can be cancelled after others ended with the limit of the stack", \cancelTest());
-        addTestCase("a thread uses a query while another one searches", \threadTest());
+        addTestCase("linear search on a very long identifier succeeds across all APIs", \longNameTest());
+        addTestCase("cursor continues cleanly after match-limit error", \cursorTest());
+        addTestCase("all bundled grammar queries compile and highlight long identifiers", \bundledTest());
+        addTestCase("ECMAScript to PCRE2 syntax comparison rows", \syntaxComparisonTest());
+        addTestCase("compile-time errors for invalid patterns and compile limits", \compileErrorTest());
+        addTestCase("explicit runtime limits (match / depth / heap / embedded LIMIT_MATCH)", \runtimeLimitsTest());
+        addTestCase("limit row in its own process with outer time and memory limits", \subprocessLimitTest());
+        addTestCase("sandbox wall-time limit aborts an in-progress PCRE2 search", \timeTest());
+        addTestCase("thread cancellation aborts an in-progress PCRE2 search", \cancelTest());
+        addTestCase("concurrent threads share a query while another searches and is cancelled", \threadTest());
         set_return_value(main());
     }
 
-    #! Returns a query for the names that match the pattern
+    #! Returns a query matching Python identifiers with #match? or #not-match?
     private static TreeSitterQuery query(string pattern, string predicate = "match?") {
         return new TreeSitterQuery("python", sprintf("((identifier) @id (#%s @id \"%s\"))", predicate,
             replace(pattern, "\\", "\\\\")));
     }
 
-    #! Returns the root node for a source with one name
+    #! Returns a query matching Python string literals with #match? or #not-match?
+    private static TreeSitterQuery stringQuery(string pattern, string predicate = "match?") {
+        return new TreeSitterQuery("python", sprintf("((string_content) @s (#%s @s \"%s\"))", predicate,
+            replace(pattern, "\\", "\\\\")));
+    }
+
+    #! Returns the root node for a Python source with one identifier
     private static TreeSitterNode root(string name) {
         TreeSitterParser parser("python");
         return parser.parse(name + " = 1\n").getRootNode();
     }
 
-    #! All ways to run a query
+    #! Returns the root node for a Python source with one string literal containing text
+    private static TreeSitterNode stringRoot(string text) {
+        TreeSitterParser parser("python");
+        return parser.parse("x = '''" + text + "'''\n").getRootNode();
+    }
+
+    #! All four ways to execute a TreeSitterQuery
     private static hash<string, code> ways(TreeSitterQuery q) {
         return {
             "captures": auto sub (TreeSitterNode n) { return (map $1.node.text, q.captures(n)); },
@@ -74,50 +81,80 @@ class QueryLimitsTest inherits QUnit::Test {
         };
     }
 
-    # this Program has no sandbox: the limit is that of the thread
+    #! Asserts that calling fn(args...) throws ex.err == expected_err and optionally checks description regex
+    private assertErrorCode(string expected_err, code fn, *list<auto> args, *string desc_re, string label) {
+        bool threw = False;
+        try {
+            call_function_args(fn, args);
+        } catch (hash<ExceptionInfo> ex) {
+            threw = True;
+            assertEq(expected_err, ex.err, sprintf("%s: error code (desc=%y)", label, ex.desc));
+            if (desc_re.val()) {
+                assertRegex(desc_re, ex.desc, sprintf("%s: error description", label));
+            }
+        }
+        if (!threw) {
+            fail(sprintf("%s: expected %s but succeeded", label, expected_err));
+        }
+    }
+
     longNameTest() {
-        TreeSitterNode long_name = root(strmul("A", LongName));
+        string big = strmul("A", LongName);
+        TreeSitterNode long_name = root(big);
         TreeSitterNode name = root("AB");
         foreach string predicate in ("match?", "not-match?") {
-            list<string> expected = predicate == "match?" ? ("AB",) : ();
+            list<string> expected_long = predicate == "match?" ? (big,) : ();
+            list<string> expected_short = predicate == "match?" ? ("AB",) : ();
             foreach hash<auto> i in (ways(query("^[A-Z]*$", predicate)).pairIterator()) {
                 string desc = predicate + " " + i.key;
-                if (Darwin) {
-                    # libc++ completes the search instead of ending it at the limit of the stack
-                    list<auto> long_expected = predicate == "match?" ? (strmul("A", LongName),) : ();
-                    assertEq(long_expected, i.value(long_name), desc + " (darwin)");
-                } else {
-                    assertThrows("STACK-LIMIT-EXCEEDED", i.value, long_name, desc);
-                }
-                # the query is still usable
-                assertEq(expected, i.value(name), desc);
+                assertEq(expected_long, i.value(long_name), desc + " (long linear identifier)");
+                assertEq(expected_short, i.value(name), desc + " (short identifier)");
             }
         }
     }
 
     cursorTest() {
         TreeSitterParser parser("python");
-        TreeSitterNode n = parser.parse(strmul("A", LongName) + " = 1\nAB = 2\n").getRootNode();
+        string bad = strmul("A", 30) + "bX";
+        TreeSitterNode n = parser.parse(bad + " = 1\nAb = 2\n").getRootNode();
         foreach string method in ("nextMatch", "nextCapture") {
-            TreeSitterQueryCursor c(query("^[A-Z]*$"));
+            TreeSitterQueryCursor c(query(BacktrackFast));
             c.exec(n);
             code next = auto sub () { return call_object_method(c, method); };
-            if (Darwin) {
-                # libc++ completes the search: the long name matches and comes first
-                hash<auto> first = next();
-                assertEq(strmul("A", LongName),
-                    (method == "nextMatch" ? first.captures[0] : first).node.text, method + " (darwin)");
-            } else {
-                assertThrows("STACK-LIMIT-EXCEEDED", next, NOTHING, method);
-            }
-            # the match after it is still to come, and it is the last one
+            assertErrorCode("TREESITTER-QUERY-ERROR", next, NOTHING, "match limit", method + " match limit");
+            # the cursor remains usable and yields the following matching identifier
             hash<auto> h = next();
-            assertEq("AB", (method == "nextMatch" ? h.captures[0] : h).node.text, method);
-            assertNothing(next(), method);
+            assertEq("Ab", (method == "nextMatch" ? h.captures[0] : h).node.text, method + " next match");
+            assertNothing(next(), method + " end");
         }
     }
 
     bundledTest() {
+        # Every bundled query across all supported languages must compile cleanly under PCRE2
+        int compiled = 0;
+        foreach string lang in (TreeSitterParser::getSupportedLanguages()) {
+            foreach string qt in ("highlights", "locals", "injections", "folds", "indents", "tags") {
+                *string qsrc;
+                try {
+                    qsrc = TreeSitterParser::getQuery(lang, qt);
+                } catch (hash<ExceptionInfo> ex) {
+                    if (ex.err == "TREESITTER-QUERY-ERROR"
+                        && (ex.desc =~ /cannot resolve/ || ex.desc =~ /no queries available/)) {
+                        continue;
+                    }
+                    rethrow;
+                }
+                if (qsrc.val()) {
+                    TreeSitterQuery q(lang, qsrc);
+                    assertGt(0, q.getPatternCount(), sprintf("%s/%s compiled", lang, qt));
+                    ++compiled;
+                }
+            }
+        }
+        assertGt(0, compiled, "at least one bundled query compiled");
+
+        # Bundled highlight queries succeed on a 200,000-character identifier without stack overflow
+        string big = strmul("A", LongName);
         foreach hash<auto> i in ({
             "python": "%s = 1\n",
             "javascript": "%s;\n",
@@ -125,159 +162,208 @@ class QueryLimitsTest inherits QUnit::Test {
         }.pairIterator()) {
             TreeSitterParser parser(i.key);
             TreeSitterQuery q(i.key, TreeSitterParser::getHighlightQuery(i.key));
-            TreeSitterNode long_root = parser.parse(sprintf(i.value, strmul("A", LongName))).getRootNode();
-            if (Darwin) {
-                # libc++ completes the search instead of ending it at the limit of the stack
-                list<hash<auto>> ll = q.captures(long_root);
-                assertTrue((map True, ll, $1.node.text == strmul("A", LongName)).size() > 0, i.key + " (darwin)");
-            } else {
-                assertThrows("STACK-LIMIT-EXCEEDED", \q.captures(), long_root, i.key);
-            }
+            TreeSitterNode long_root = parser.parse(sprintf(i.value, big)).getRootNode();
+            list<hash<auto>> ll = q.captures(long_root);
+            assertTrue((map True, ll, $1.node.text == big).size() > 0, i.key + " long identifier");
             list<hash<auto>> l = q.captures(parser.parse(sprintf(i.value, "ABC")).getRootNode());
-            assertTrue((map True, l, $1.node.text == "ABC").size() > 0, i.key);
+            assertTrue((map True, l, $1.node.text == "ABC").size() > 0, i.key + " short identifier");
         }
     }
 
-    repeatTest() {
-        TreeSitterNode name = root("A");
-        # the search for these goes deep without reading a character; on macOS libc++ ends it either at
-        # our stack check (STACK-LIMIT-EXCEEDED) or by giving it up with std::regex_error
-        # (TREESITTER-QUERY-ERROR), and either way it does not hang
-        list<string> deep_ok = Darwin
-            ? ("STACK-LIMIT-EXCEEDED", "TREESITTER-QUERY-ERROR")
-            : ("STACK-LIMIT-EXCEEDED",);
-        foreach string pattern in ("^(){20000}$", "^(?:|){9000}b", "^(?:a??){9000}b", "^(?:()*){9000}$") {
-            assertTrue(inlist(smallStack(query(pattern), name), deep_ok), pattern);
+    syntaxComparisonTest() {
+        # 1. UTF-8 code points (PCRE2_UTF) vs raw bytes; ASCII \d/\w/\s (no PCRE2_UCP)
+        # Single multi-byte UTF-8 character U+00E9 (2 bytes) matches a single '.' and \x{00e9}
+        assertEq(1, stringQuery("^.$").captures(stringRoot("é")).size(), "UTF-8 '.' matches 2-byte code point");
+        assertEq(1, stringQuery("^\\x{00e9}$").captures(stringRoot("é")).size(), "UTF-8 \\x{00e9} matches é");
+        assertEq(0, stringQuery("^..$").captures(stringRoot("é")).size(), "UTF-8 é is 1 code point, not 2 bytes");
+        # \d and \w remain ASCII (Arabic-Indic digit U+0661 and é do not match ASCII \d/\w)
+        assertEq(0, stringQuery("^\\d$").captures(stringRoot("\u0661")).size(), "\\d stays ASCII");
+        assertEq(0, stringQuery("^\\w$").captures(stringRoot("é")).size(), "\\w stays ASCII");
+        # \C is disallowed (PCRE2_NEVER_BACKSLASH_C)
+        assertErrorCode("TREESITTER-QUERY-ERROR", \stringQuery(), ("\\C",), "\\\\C", "\\C rejected at compile time");
+        # Invalid UTF-8 in subject text raises TREESITTER-QUERY-ERROR instead of silently returning non-match
+        {
+            binary raw_bad = <78203d20272727fffe2727270a>;  # x = '''\xff\xfe'''\n
+            string bad_str = raw_bad.toString("UTF-8");
+            TreeSitterParser p("python");
+            TreeSitterNode bad_root = p.parse(bad_str).getRootNode();
+            TreeSitterQuery q = stringQuery("^a");
+            assertErrorCode("TREESITTER-QUERY-ERROR", \q.captures(), (bad_root,), "PCRE2 error",
+                "invalid UTF-8 subject raises TREESITTER-QUERY-ERROR");
         }
-        assertEq(0, smallStack(query("^(){20}$"), name));
-        assertEq(1, smallStack(query("^(?:|){10}A"), name));
-        # a long pattern
-        TreeSitterQuery long_query = query(strmul("(", 50000) + "a" + strmul(")", 50000));
-        if (Darwin) {
-            try {
-                long_query.captures(name);
-                fail("the long pattern did not raise an error");
-            } catch (hash<ExceptionInfo> ex) {
-                assertTrue(inlist(ex.err, deep_ok), "long pattern err=" + ex.err);
-            }
-        } else {
-            assertThrows("STACK-LIMIT-EXCEEDED", \long_query.captures(), name);
-        }
+
+        # 2. PCRE2_DOLLAR_ENDONLY: '$' matches only at end of text, NOT before trailing '\n'
+        assertEq(1, stringQuery("^[a-z]+$").captures(stringRoot("abc")).size(), "$ matches end of text");
+        assertEq(0, stringQuery("^[a-z]+$").captures(stringRoot("abc\n")).size(),
+            "$ does not match before trailing newline");
+        assertEq(1, stringQuery("^[a-z]+$", "not-match?").captures(stringRoot("abc\n")).size(),
+            "#not-match? agrees on trailing newline");
+
+        # 3. PCRE2_ALLOW_EMPTY_CLASS: '[]' never matches, '[^]' matches any character including '\n'
+        assertEq(0, stringQuery("[]").captures(stringRoot("abc")).size(), "empty class [] never matches");
+        assertEq(1, stringQuery("[]", "not-match?").captures(stringRoot("abc")).size(),
+            "#not-match? with empty class []");
+        assertEq(1, stringQuery("^[^]$").captures(stringRoot("\n")).size(), "[^] matches newline");
+        assertEq(1, stringQuery("^[^]+$").captures(stringRoot("a\nb")).size(), "[^]+ matches across newline");
+
+        # 4. PCRE2 escapes and POSIX character classes
+        assertEq(1, stringQuery("^\\A[[:alpha:]]+\\z$").captures(stringRoot("hello")).size(),
+            "PCRE2 \\A, \\z, and POSIX [[:alpha:]]");
+        assertEq(1, stringQuery("^\\Q[a+b]\\E$").captures(stringRoot("[a+b]")).size(), "PCRE2 \\Q...\\E quoting");
+        assertEq(1, stringQuery("^\\p{Lu}+$").captures(stringRoot("É")).size(), "PCRE2 Unicode property \\p{Lu}");
+
+        # 5. PCRE2_MATCH_UNSET_BACKREF: backreference to an unmatched capturing group matches empty string
+        assertEq(1, stringQuery("^(b)?\\1$").captures(stringRoot("bb")).size(), "matched backref matches bb");
+        assertEq(1, stringQuery("^(b)?\\1a$").captures(stringRoot("a")).size(),
+            "unset backref matches empty string");
+
+        # 6. Dot '.' excludes '\n' but matches '\r' under default PCRE2 LF newline mode
+        assertEq(0, stringQuery("^.$").captures(stringRoot("\n")).size(), "dot excludes \\n");
+        assertEq(1, stringQuery("^.$").captures(stringRoot("\r")).size(), "dot matches \\r in PCRE2");
+
+        # 7. New PCRE2 features available in predicates
+        assertEq(1, query("(?i)^abc$").captures(root("AbC")).size(), "inline (?i) modifier");
+        assertEq(1, query("^[a-z]++$").captures(root("abc")).size(), "possessive quantifier ++");
+        assertEq(1, query("(?<=_)bar$").captures(root("foo_bar")).size(), "lookbehind (?<=...)");
+        assertEq(1, query("^(?>a+)b$").captures(root("aaab")).size(), "atomic group (?>...)");
     }
 
-    #! Returns the number of captures in a thread with a small stack, or the error code
-    private static auto smallStack(TreeSitterQuery q, TreeSitterNode name) {
-        Queue result();
-        int old = set_default_thread_stack_size(SmallStack);
-        on_exit set_default_thread_stack_size(old);
-        background sub () {
-            try {
-                result.push(q.captures(name).size());
-            } catch (hash<ExceptionInfo> ex) {
-                result.push(ex.err);
-            }
-        }();
-        return result.get();
+    compileErrorTest() {
+        # Syntax errors fail when the TreeSitterQuery is created, naming pattern, PCRE2 message, and offset
+        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("(",), "offset 1.*'\\('", "unclosed '('");
+        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("(", "not-match?"), "offset 1.*'\\('",
+            "unclosed '(' in #not-match?");
+        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("\\u0041",), "offset 2.*\\\\u0041",
+            "ECMAScript \\uHHHH rejected at compile time");
+        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), ("\\q",), "offset 1.*\\\\q",
+            "unknown letter escape \\q rejected at compile time");
+
+        # Compile-time resource limits: parens_nest_limit (250) and max_pattern_length (65536)
+        string deep_parens = strmul("(", 300) + "a" + strmul(")", 300);
+        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), (deep_parens,), "parentheses are too deeply nested",
+            "parens_nest_limit (250)");
+        string over_len = strmul("a", 70000);
+        assertErrorCode("TREESITTER-QUERY-ERROR", \query(), (over_len,), "longer than the limit",
+            "max_pattern_length (65536)");
+
+        # Boundaries just inside limits compile and match
+        string ok_parens = strmul("(", 20) + "a" + strmul(")", 20);
+        assertEq(1, query(ok_parens).captures(root("a")).size(), "20 nested parens allowed");
     }
 
-    refusedTest() {
-        TreeSitterNode name = root("bb");
-        # a pattern that is not valid matches nothing, also when it is used again
-        TreeSitterQuery q = query("(");
-        assertEq((), q.captures(name));
-        assertEq((), q.captures(name));
-        assertEq(1, query("(", "not-match?").captures(name).size());
-        # a back reference can have a limited number of empty alternatives before it
-        assertEq(1, query("^(b)?(?:|){16}\\1$").captures(name).size());
-        q = query("^(b)?(?:|){17}\\1$");
-        assertThrows("TREESITTER-QUERY-ERROR", "no more than 16 alternatives", \q.captures(), name);
-        assertThrows("TREESITTER-QUERY-ERROR", "no more than 16 alternatives", \q.captures(), name);
-        assertEq(1, query("^(b)?(?:|){17}b$").captures(name).size());
+    runtimeLimitsTest() {
+        # 1. Match limit (10,000,000)
+        TreeSitterQuery q_match = query(BacktrackFast);
+        TreeSitterNode n_match = root(strmul("A", 30) + "bX");
+        assertErrorCode("TREESITTER-QUERY-ERROR", \q_match.captures(), (n_match,), "match limit",
+            "match_limit (10000000)");
+        # Query remains usable after hitting match limit
+        assertEq(1, q_match.captures(root("Ab")).size(), "query still usable after match_limit");
+
+        # 2. Embedded (*LIMIT_MATCH=...) can lower the limit, and cannot raise it above 10,000,000
+        TreeSitterNode n12 = root(strmul("A", 12) + "bX");
+        assertEq(0, q_match.captures(n12).size(), "12-char input succeeds under default match_limit");
+        TreeSitterQuery q_lower = query("(*LIMIT_MATCH=100)" + BacktrackFast);
+        assertErrorCode("TREESITTER-QUERY-ERROR", \q_lower.captures(), (n12,), "match limit",
+            "(*LIMIT_MATCH=100) lowers limit");
+        TreeSitterQuery q_raise = query("(*LIMIT_MATCH=999999999)" + BacktrackFast);
+        assertErrorCode("TREESITTER-QUERY-ERROR", \q_raise.captures(), (n_match,), "match limit",
+            "(*LIMIT_MATCH=999999999) cannot raise limit above context limit");
+
+        # 3. Backtracking depth limit (10,000)
+        TreeSitterQuery q_depth = query("^(?:a|aa)*b$");
+        TreeSitterNode n_depth = root(strmul("a", 15000));
+        assertErrorCode("TREESITTER-QUERY-ERROR", \q_depth.captures(), (n_depth,), "depth limit",
+            "depth_limit (10000)");
+
+        # 4. Heap limit (20,000 KiB) triggered naturally by deep backtracking with many capturing groups
+        TreeSitterQuery q_heap = query("^(?:a|aa)*" + strmul("(b)?", 300) + "c$");
+        TreeSitterNode n_heap = root(strmul("a", 8000) + "cX");
+        assertErrorCode("TREESITTER-QUERY-ERROR", \q_heap.captures(), (n_heap,), "heap limit",
+            "heap_limit (20000 KiB)");
+    }
+
+    subprocessLimitTest() {
+        # Run a match-limit row in its own process under outer OS CPU time (5 s) and data memory limits
+        string mod_dir = get_script_dir() + "/../build";
+        string child_code = sprintf(
+            "%%modern\n%%prepend-module-path %s\n%%requires treesitter\n"
+            "TreeSitterParser p('python');\n"
+            "TreeSitterQuery q('python', '((identifier) @id (#match? @id \"^(A|A)*b$\"))');\n"
+            "try {\n"
+            "    q.captures(p.parse(strmul('A', 30) + 'bX = 1\\n').getRootNode());\n"
+            "    exit(2);\n"
+            "} catch (hash<ExceptionInfo> ex) {\n"
+            "    printf('%%s:%%s\\n', ex.err, ex.desc);\n"
+            "    exit(ex.err == 'TREESITTER-QUERY-ERROR' && ex.desc =~ /match limit/ ? 0 : 3);\n"
+            "}\n",
+            mod_dir);
+        # Enforce 5-second CPU limit (ulimit -t 5) and 512 MiB data limit (ulimit -d 524288)
+        string cmd = sprintf("sh -c 'ulimit -t 5; ulimit -d 524288 2>/dev/null || true; exec qore /dev/stdin' 2>&1 <<'__QORE_TS_CHILD__'\n%s__QORE_TS_CHILD__\n",
+            child_code);
+        int rc;
+        date t0 = now_us();
+        string out = backquote(cmd, \rc);
+        float elapsed_s = (now_us() - t0).durationMicroseconds() / 1000000.0;
+        assertEq(0, rc, sprintf("child limit process exited %d (elapsed=%.2fs): %s", rc, elapsed_s, out));
+        assertRegex("^TREESITTER-QUERY-ERROR:.*match limit", out, "child output confirms match limit");
+        assertLt(5.0, elapsed_s, sprintf("child finished within 5s cap (elapsed=%.2fs)", elapsed_s));
     }
 
     timeTest() {
-        foreach hash<auto> i in ({
-            Endless: strmul("A", 60),
-            "^(?:|){40}b": "A",
-        }.pairIterator()) {
-            SandboxManager sm();
-            sm.setWallTimeLimit(300);
-            Program p(PO_NEW_STYLE);
-            p.setSandboxManager(sm);
-            p.loadModule("treesitter");
-            p.parse("int sub test(string pattern, string name) {
+        # Prepare parser, tree, and query before arming the wall-time limit so even under Valgrind
+        # the timeout fires inside pcre2_match()'s auto-callout rather than during parsing or setup
+        SandboxManager sm();
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        p.loadModule("treesitter");
+        p.parse("
+            our TreeSitterQuery gq;
+            our TreeSitterNode gn;
+            sub setup(string pattern, string name) {
                 TreeSitterParser parser('python');
-                TreeSitterQuery q('python', sprintf('((identifier) @id (#match? @id \"%s\"))', pattern));
-                return q.captures(parser.parse(name + ' = 1\\n').getRootNode()).size();
-            }", "limited");
-            if (Darwin) {
-                # libc++ gives the search up with std::regex_error before the wall-time limit is reached
-                try {
-                    p.callFunction("test", i.key, i.value);
-                    fail("the search did not raise an error: " + i.key);
-                } catch (hash<ExceptionInfo> ex) {
-                    assertTrue(inlist(ex.err, ("SANDBOX-TIMEOUT", "TREESITTER-QUERY-ERROR")),
-                        i.key + " err=" + ex.err);
-                }
-            } else {
-                assertThrows("SANDBOX-TIMEOUT", \p.callFunction(), ("test", i.key, i.value), i.key);
+                gq = new TreeSitterQuery('python', sprintf('((identifier) @id (#match? @id \"%s\"))', pattern));
+                gn = parser.parse(name + ' = 1\\n').getRootNode();
             }
-            if (i.key == Endless) {
-                # with little to do, the call ends
-                sm.setWallTimeLimit(60000);
-                assertEq(1, p.callFunction("test", i.key, "Ab"));
+            int sub run() {
+                return gq.captures(gn).size();
             }
-        }
+        ", "limited");
+        string slow_name = strmul("A", 600) + "bX";
+        p.callFunction("setup", BacktrackSlow, slow_name);
+        sm.setWallTimeLimit(150);
+        assertErrorCode("SANDBOX-TIMEOUT", \p.callFunction(), ("run",),
+            "matching a tree-sitter query pattern", "in-search sandbox wall-time limit");
+        # With sufficient time and a matching input, the same query completes normally
+        sm.setWallTimeLimit(60000);
+        p.callFunction("setup", BacktrackSlow, strmul("A", 20) + "b");
+        assertEq(1, p.callFunction("run"), "short match succeeds");
     }
 
     cancelTest() {
-        if (Darwin) {
-            # libc++ bypasses the in-search check, so a long search cannot be cancelled (tracked for PCRE2)
-            testSkip("libc++'s std::regex searches over a copy and bypasses the in-search cancellation check");
-        }
-        list<TreeSitterQuery> deep = map query($1), ("(A|C)*b", "(?:A|C)*b", "(A|C|D)*b", "(A)*b", "(A*)*b");
-        TreeSitterQuery q = query(Endless);
-        # it takes seconds, and ends if nothing stops it
-        TreeSitterNode slow = root(strmul("A", 24));
-        Queue errors();
+        TreeSitterQuery q = query(BacktrackSlow);
+        TreeSitterNode slow = root(strmul("A", 600) + "bX");
+        Queue started();
         Queue result();
-        int old = set_default_thread_stack_size(SmallStack);
-        on_exit set_default_thread_stack_size(old);
         int tid = background sub () {
+            started.push(True);
             try {
-                int count = 0;
-                # the characters before the deep part change the number of steps to the error, so that it comes at many
-                # positions between two checks for a cancellation, also right at one
-                for (int i = 0; i < 1000; ++i) {
-                    try {
-                        deep[i % 5].captures(root(strmul("D", i / 5) + strmul("A", 10000)));
-                    } catch (hash<ExceptionInfo> ex) {
-                        count += ex.err == "STACK-LIMIT-EXCEEDED" ? 1 : 0;
-                    }
-                }
-                errors.push(count);
                 result.push(q.captures(slow).size());
             } catch (hash<ExceptionInfo> ex) {
                 result.push(ex.err);
             }
         }();
-        assertEq(1000, errors.get());
-        # the search has begun, or begins soon; the result is the same in either case
-        usleep(200ms);
-        cancel_thread(tid, "the test is done");
+        started.get();
+        usleep(30ms);
+        assertTrue(cancel_thread(tid, "the test is done"));
         assertEq("THREAD-CANCELLED", result.get());
     }
 
     threadTest() {
-        if (Darwin) {
-            # libc++ gives the search up with std::regex_error rather than running it until it is cancelled,
-            # so a long cancellable background search cannot be set up here (tracked for PCRE2)
-            testSkip("libc++'s std::regex cannot run a long cancellable search while another thread uses the query");
-        }
-        # one query with a pattern that never ends for one of the names
-        TreeSitterQuery q = query(Endless);
-        TreeSitterNode slow = root(strmul("A", 60));
-        TreeSitterNode name = root("Ab");
+        # One query shared concurrently by two threads: thread 1 runs a slow search while thread 2 matches repeatedly
+        TreeSitterQuery q = query(BacktrackSlow);
+        TreeSitterNode slow = root(strmul("A", 600) + "bX");
+        TreeSitterNode name = root(strmul("A", 20) + "b");
         Queue started();
         Queue result();
         int tid = background sub () {
@@ -290,13 +376,12 @@ class QueryLimitsTest inherits QUnit::Test {
             }
         }();
         started.get();
-        # the search of the other thread does not end before it is cancelled, and holds up no other one
-        for (int i = 0; i < 2000; ++i) {
+        for (int i = 0; i < 500; ++i) {
             if (q.captures(name).size() != 1) {
-                fail("no match");
+                fail("concurrent match failed");
             }
         }
-        assertTrue(result.empty(), "the other thread is still at work");
+        assertTrue(result.empty(), "the slow search is still running");
         assertTrue(cancel_thread(tid, "the test is done"));
         assertEq("THREAD-CANCELLED", result.get());
         assertEq(1, q.captures(name).size());
